@@ -58,7 +58,10 @@ void RightEyeDisabler::ReportEndFrame() {
     if (!enabled)
         return;
 
-    enable_for_frame = Settings::values.disable_right_eye_render.GetValue();
+     // The right eye is required by every stereoscopic mode (SBS, anaglyph, interlaced,
+    // cardboard), so only allow skipping it when 3D output is Off.
+    enable_for_frame = Settings::values.disable_right_eye_render.GetValue() &&
+        Settings::values.render_3d.GetValue() == Settings::StereoRenderOption::Off;
 
     if (display_tranfer_happened) {
         top_screen_drawn = false;
