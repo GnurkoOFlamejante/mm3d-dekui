@@ -35,6 +35,7 @@
 #include "mm3d/notebook.h"
 #include "mm3d/widescreen.h"
 #include "mm3d/screen_shrink.h"
+#include "mm3d/stereo.h"
 #include "mm3d/minimap.h"
 #include "mm3d/diagnostics.h"
 #endif
@@ -1225,12 +1226,18 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     // This must precede PrepareDraw, outside the presentation render pass.
     for(const auto& [id,layer]:rasterizer.PromptOverlays())
         if(layer && layer->Visible())layer->PrepareForSampling();
-    const bool wide_supported=layout.top_screen_enabled && layout.is_rotated &&
-        layout.render_3d_mode==Settings::StereoRenderOption::Off;
+    // DekUI composes in one mono space. Side-by-side stereo reuses it per eye;
+    // other stereo modes blend both eyes in one image and keep the native path.
+    const int stereo_mode=static_cast<int>(layout.render_3d_mode);
+    const bool side_by_side=MM3D::Stereo::Supported(stereo_mode);
+    MM3D::Stereo::presented.store(side_by_side ? stereo_mode : 0);
+    const bool composition_layout=layout.top_screen_enabled && layout.is_rotated &&
+        (layout.render_3d_mode==Settings::StereoRenderOption::Off || side_by_side);
+    const bool wide_supported=composition_layout;
     MM3D::Widescreen::supported_layout.store(wide_supported);
     if(MM3D::Widescreen::Active())
         layout.top_screen=MM3D::Widescreen::FitTop(layout.top_screen,layout.bottom_screen,
-            layout.width,layout.bottom_screen_enabled);
+            MM3D::Stereo::MonoWidth(stereo_mode,layout.width),layout.bottom_screen_enabled);
     if(wide_supported&&MM3D::ScreenShrink::native_normalized.load())
         layout.top_screen=MM3D::ScreenShrink::Bounds(layout.top_screen,
             MM3D::ScreenShrink::presentation_scale.load());
@@ -1282,8 +1289,18 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
 
 #ifdef ENABLE_MM3D_PRESENTATION
     const bool notebook_visible = MM3D::Profiles::NotebookDetectedThisFrame();
-    if (notebook_visible && MM3D::Notebook::detail_preview.load() && !MM3D::Notebook::transparent_copy.load() && layout.top_screen_enabled &&
-        layout.is_rotated && layout.render_3d_mode == Settings::StereoRenderOption::Off) {
+    // Draw every DekUI layer once per eye at screen depth. Off runs one pass
+    // with the identity eye, which reproduces the original projection.
+    for (unsigned eye = 0; eye < MM3D::Stereo::EyeCount(stereo_mode); ++eye) {
+    const auto eye_map = MM3D::Stereo::EyeTransform(stereo_mode, layout.width, eye);
+    draw_info.modelview = MM3D::Stereo::Orthographic(layout.width, layout.height, eye_map);
+    const auto eye_scissor = [&](s32 left, s32 top, s32 right, s32 bottom) {
+        const auto span = MM3D::Stereo::SpanToEye(stereo_mode, layout.width, eye, left,
+                                                  right - left);
+        return vk::Rect2D{{span[0], top}, {u32(span[1]), u32(std::max(0, bottom - top))}};
+    };
+    if (notebook_visible && MM3D::Notebook::detail_preview.load() && !MM3D::Notebook::transparent_copy.load() &&
+        composition_layout) {
         // Sample the actual composed lower framebuffer. Existing screen texcoords
         // handle the 3DS rotation/transfer; scissor selects the textbox region.
         const float width = top_screen.GetWidth() * MM3D::Notebook::detail_scale.load();
@@ -1298,7 +1315,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         const s32 bottom = std::clamp<s32>(y + (source_bottom-source_top)*pixels, top,
                                           std::min(top_screen.bottom, layout.height));
         if (right > left && bottom > top) {
-            const vk::Rect2D clip{{left,top},{u32(right-left),u32(bottom-top)}};
+            const vk::Rect2D clip=eye_scissor(left,top,right,bottom);
             scheduler.Record([clip](vk::CommandBuffer cmd) { cmd.setScissor(0, clip); });
             draw_info.layer = 0;
             ApplySecondLayerOpacity(1.f);
@@ -1324,8 +1341,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
     const bool layer_enabled = camera_layer ? MM3D::CameraMidpoint::enabled.load() && camera_visible : minimap ? MM3D::Minimap::LegacyCopy && MM3D::Minimap::enabled.load() && MM3D::Minimap::marker_seen : panel_copy ? notebook_visible && MM3D::Notebook::detail_preview.load() &&
         MM3D::Notebook::transparent_copy.load() : MM3D::Profiles::Active(id) &&
         (!prompt->profile.panel_copy || MM3D::Profiles::ContextDetectedThisFrame(prompt->profile.required_context));
-    if (prompt && prompt->Visible() && layer_enabled && layout.top_screen_enabled &&
-        layout.render_3d_mode == Settings::StereoRenderOption::Off && layout.is_rotated) {
+    if (prompt && prompt->Visible() && layer_enabled && composition_layout) {
         const auto set = present_heap.Commit();
         for (u32 i = 0; i < 3; ++i)
             update_queue.AddImageSampler(set, 0, i, prompt->View(), present_samplers[0]);
@@ -1399,7 +1415,7 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         const s32 right = std::clamp<s32>(x+width*cu1,left,std::min(top_screen.right,layout.width));
         const s32 top = std::clamp<s32>(y+height*cv0,top_screen.top,std::min(top_screen.bottom,layout.height));
         const s32 bottom = std::clamp<s32>(y+height*cv1,top,std::min(top_screen.bottom,layout.height));
-        const vk::Rect2D crop_scissor{{left,top},{u32(right-left),u32(bottom-top)}};
+        const vk::Rect2D crop_scissor=eye_scissor(left,top,right,bottom);
         scheduler.Record([crop_scissor](vk::CommandBuffer cmd) { cmd.setScissor(0, crop_scissor); });
         const float panel_opacity = camera_layer ? 1.f : minimap ? MM3D::Minimap::opacity.load() : MM3D::Profiles::FadeOpacity(profile);
         DrawSingleScreen(2, x, y, width, height, Layout::DisplayOrientation::Landscape,
@@ -1410,6 +1426,8 @@ void RendererVulkan::DrawScreens(Frame* frame, const Layout::FramebufferLayout& 
         screen_infos[2].texcoords = saved_coords;
     }
     }
+    } // eye
+    draw_info.modelview = MakeOrthographicMatrix(layout.width, layout.height);
 #endif
     DrawCursor(layout);
 
