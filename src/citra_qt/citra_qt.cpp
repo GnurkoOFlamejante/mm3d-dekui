@@ -1894,6 +1894,15 @@ void GMainWindow::BootGame(const QString& filename) {
     Settings::values.layout_option=Settings::LayoutOption::SingleScreen;
     Settings::values.graphics_api.SetGlobal(true);
     Settings::values.graphics_api=Settings::GraphicsAPI::Vulkan;
+    // DekUI composes its single-screen layers in side-by-side 3D only. Older
+    // configs with another stereo mode fall back to Off.
+    Settings::values.render_3d.SetGlobal(true);
+    if(!MM3D::Stereo::Supported(static_cast<int>(Settings::values.render_3d.GetValue())))
+        Settings::values.render_3d=Settings::StereoRenderOption::Off;
+    Settings::values.factor_3d.SetGlobal(true);
+    Settings::values.swap_eyes_3d.SetGlobal(true);
+    Settings::values.disable_right_eye_render.SetGlobal(true);
+    Settings::values.disable_right_eye_render=false;
 #endif
     system.ApplySettings();
 
