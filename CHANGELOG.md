@@ -1,3 +1,13 @@
+## Unreleased
+
+### Added
+
+- **Side-by-side 3D**
+  - Enable under **Graphics → 3D**. Half width for 3D TVs and projectors; full width for VR headsets and viewers.
+  - Uses the game's real left and right eyes. Adjustable depth and eye swap apply live.
+  - HUD panels, minimap and the settings window are drawn in both eyes. The game runs at 30 FPS while 3D is on.
+  - See `docs/mm3d/stereo-3d.md`.
+
 ## 1.1.0
 
 ### Added

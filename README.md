@@ -25,6 +25,7 @@ A custom fork of Azahar is used as the backing engine.
 - HUD scaling, positioning, spacing, and visibility controls
 - Difficulty options (damage multiplier, adjustable red potion, blue potion, and bottled fairy healing, no heart, rupee, fairy, or magic drops, disabled ammo pickups, rupee loss or moon crash on death, and 2×/3× purchase prices)
 - Widescreen, increased FOV, and slider to adjust camera distance
+- Side-by-side stereoscopic 3D for 3D TVs, projectors and VR viewers, with adjustable depth
 - References in text to the bottom screen and other 3DS specific features have been replaced with any new controls for a more console-like experience
 - Correct rupee sounds for HLE audio (for the first time through a 3DS emulator!)
 - Pause menu background image adapts to resolution (3DS/emulators default to 240p)
