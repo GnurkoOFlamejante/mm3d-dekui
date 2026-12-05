@@ -30,6 +30,7 @@
 #include "mm3d/classic_saving.h"
 #include "mm3d/ocarina_input.h"
 #include "mm3d/file_select_input.h"
+#include "mm3d/stereo.h"
 #endif
 
 SERVICE_CONSTRUCT_IMPL(Service::HID::Module)
@@ -361,9 +362,18 @@ void Module::UpdatePadCallback(std::uintptr_t user_data, s64 cycles_late) {
 
     // TODO(xperia64): How the 3D Slider is updated by the HID module needs to be RE'd
     // and possibly moved to its own Core::Timing event.
-    mem->pad.sliderstate_3d = (Settings::values.factor_3d.GetValue() / 100.0f);
-    system.Kernel().GetSharedPageHandler().Set3DSlider(Settings::values.factor_3d.GetValue() /
-                                                       100.0f);
+#ifdef ENABLE_MM3D_PRESENTATION
+    // DekUI only presents side-by-side stereo. Elsewhere keep the slider at zero
+    // so the game stays on its mono path instead of rendering a hidden right eye.
+    const float slider_3d =
+        MM3D::Stereo::SliderFactor(static_cast<int>(Settings::values.render_3d.GetValue()),
+                                   Settings::values.factor_3d.GetValue()) /
+        100.0f;
+#else
+    const float slider_3d = Settings::values.factor_3d.GetValue() / 100.0f;
+#endif
+    mem->pad.sliderstate_3d = slider_3d;
+    system.Kernel().GetSharedPageHandler().Set3DSlider(slider_3d);
 
     // Reschedule recurrent event
     system.CoreTiming().ScheduleEvent(pad_update_ticks - cycles_late, pad_update_event);
