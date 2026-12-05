@@ -14,6 +14,9 @@
 #include "core/hle/kernel/shared_page.h"
 #include "core/hle/service/ptm/ptm.h"
 #include "core/movie.h"
+#ifdef ENABLE_MM3D_PRESENTATION
+#include "mm3d/stereo.h"
+#endif
 
 SERIALIZE_EXPORT_IMPL(SharedPage::Handler)
 
@@ -85,7 +88,14 @@ Handler::Handler(Core::Timing& timing, u64 override_init_time) : timing(timing) 
                                              std::bind(&Handler::UpdateTimeCallback, this, _1, _2));
     timing.ScheduleEvent(0, update_time_event, 0, 0);
 
+#ifdef ENABLE_MM3D_PRESENTATION
+    float slidestate =
+        MM3D::Stereo::SliderFactor(static_cast<int>(Settings::values.render_3d.GetValue()),
+                                   Settings::values.factor_3d.GetValue()) /
+        100.0f;
+#else
     float slidestate = Settings::values.factor_3d.GetValue() / 100.0f;
+#endif
     shared_page.sliderstate_3d = static_cast<float_le>(slidestate);
 
     // TODO(PabloMK7)
