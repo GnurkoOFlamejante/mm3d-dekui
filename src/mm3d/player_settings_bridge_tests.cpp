@@ -16,6 +16,10 @@ struct Values {
     Setting<float> volume{1.f};
     Setting<bool> use_vsync{true}, use_disk_shader_cache{true}, custom_textures{false};
     Setting<bool> use_hw_shader{false}, async_shader_compilation{false};
+    enum class Stereo : unsigned { Off, SideBySide, SideBySideFull, Anaglyph };
+    Setting<Stereo> render_3d{Stereo::Off};
+    Setting<unsigned> factor_3d{0};
+    Setting<bool> swap_eyes_3d{false};
 };
 void Check(bool pass, const char* message) {
     if (!pass) { std::fprintf(stderr, "%s\n", message); std::exit(1); }
@@ -65,5 +69,30 @@ int main() {
     Check(volume == 75 && set_volume == 25, "do not lose a newly queued request");
     tick();
     Check(volume == 25 && saved == 6 && applied == 4, "apply subsequent request next poll");
+
+    // Side-by-side 3D: mode reapplies the layout; depth and eye order are live.
+    Check(stereo_mode == 0 && stereo_depth == 50 && stereo_swap_eyes == 0,
+          "unset 3D slider publishes the default depth");
+    const int applied_before = applied, saved_before = saved;
+    set_stereo_mode = 1;
+    tick();
+    Check(values.render_3d.value == Values::Stereo::SideBySide && stereo_mode == 1 &&
+              applied == applied_before + 1 && saved == saved_before + 1,
+          "3D mode applies runtime settings once and saves");
+    set_stereo_depth = 70; set_stereo_swap_eyes = 1;
+    tick();
+    Check(values.factor_3d.value == 70 && values.swap_eyes_3d.value && stereo_depth == 70 &&
+              stereo_swap_eyes == 1 && applied == applied_before + 1 && saved == saved_before + 2,
+          "depth and swap save without reapplying the renderer");
+    set_stereo_depth = 500;
+    tick();
+    Check(values.factor_3d.value == 100 && stereo_depth == 100, "clamp 3D depth");
+    set_stereo_mode = 3;
+    tick();
+    Check(values.render_3d.value == Values::Stereo::Off && stereo_mode == 0,
+          "unsupported stereo modes are stored as Off");
+    values.render_3d.value = Values::Stereo::Anaglyph;
+    tick();
+    Check(stereo_mode == 0, "publish non side-by-side modes as Off");
     std::puts("Shared player settings bridge checks passed");
 }

@@ -29,6 +29,9 @@ target_link_libraries(mm3d_translation_tests PRIVATE Qt6::Core citra_common ${PL
 add_test(NAME mm3d_translation COMMAND mm3d_translation_tests)
 target_include_directories(mm3d_player_settings_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
 add_test(NAME mm3d_player_settings COMMAND mm3d_player_settings_tests)
+add_executable(mm3d_stereo_tests stereo_tests.cpp)
+target_include_directories(mm3d_stereo_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME mm3d_stereo COMMAND mm3d_stereo_tests)
 
 add_executable(mm3d_visibility_depth_tests visibility_depth_tests.cpp)
 target_include_directories(mm3d_visibility_depth_tests PRIVATE "${PROJECT_SOURCE_DIR}/src")

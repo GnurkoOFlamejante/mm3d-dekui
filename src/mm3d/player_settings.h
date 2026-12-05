@@ -8,6 +8,10 @@ inline std::atomic<int> set_resolution{-1}, set_volume{-1}, set_vsync{-1}, set_c
 inline std::atomic<int> hardware_shaders{0}, set_hardware_shaders{-1};
 inline std::atomic<int> async_shaders{0}, set_async_shaders{-1};
 inline std::atomic<int> textures{0}, set_textures{-1};
+// Side-by-side 3D: mode is MM3D::Stereo::Mode, depth is the 3D slider percent.
+inline std::atomic<int> stereo_mode{0}, set_stereo_mode{-1};
+inline std::atomic<int> stereo_depth{50}, set_stereo_depth{-1};
+inline std::atomic<int> stereo_swap_eyes{0}, set_stereo_swap_eyes{-1};
 inline std::atomic<bool> open_textures{false};
 inline std::atomic<bool> open_cheats{false};
 // Frontend signals after the shader/loading screen has faded away.

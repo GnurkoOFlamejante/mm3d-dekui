@@ -94,7 +94,14 @@ inline void Stop() {
     std::scoped_lock lock(mutex);
     capture_until=test_until=0; selected=-1;
 }
-inline bool Observe(const Draw& draw,const std::array<int,4>& scissor) {
+// The game renders its top screen 480 wide in mono and 240 wide per eye in
+// stereo 3D. Treat both as the same draw so saved and built-in rules still match.
+inline Draw Normalized(Draw draw) {
+    if(draw.height==400 && draw.width==240)draw.width=480;
+    return draw;
+}
+inline bool Observe(const Draw& observed,const std::array<int,4>& scissor) {
+    const Draw draw=Normalized(observed);
     std::scoped_lock lock(mutex);
     const auto now=Now();
     if(now<capture_until) {
@@ -102,7 +109,8 @@ inline bool Observe(const Draw& draw,const std::array<int,4>& scissor) {
         if(it!=candidates.end()) { ++it->observations; it->scissor=scissor; }
         else if(candidates.size()<128) candidates.push_back({draw,1,scissor});
     }
-    const bool bypass=draw==TransitionOverlay || (std::find(saved_draws.begin(),saved_draws.end(),draw)!=saved_draws.end()) ||
+    const bool bypass=draw==TransitionOverlay ||
+        std::any_of(saved_draws.begin(),saved_draws.end(),[&](const Draw& saved){return Normalized(saved)==draw;}) ||
         (now<test_until && selected>=0 && selected<int(candidates.size()) &&
         candidates[selected].draw==draw);
     if(bypass) ++bypassed;

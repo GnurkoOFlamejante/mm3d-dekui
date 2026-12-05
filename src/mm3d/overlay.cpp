@@ -54,6 +54,7 @@
 #include "mm3d/fog.h"
 #include "mm3d/bottle_healing.h"
 #include "mm3d/player_settings.h"
+#include "mm3d/stereo.h"
 #include "mm3d/settings.h"
 #include "mm3d/restoration_hud.h"
 #include "mm3d/player_hud.h"
@@ -91,7 +92,10 @@ QString SettingsBackupPath(const QString& directory,const QString& kind) {
     return folder+QDateTime::currentDateTimeUtc().toString("yyyy-MM-dd_HH-mm-ss-zzz")+
         "-"+kind+"-"+QUuid::createUuid().toString(QUuid::WithoutBraces)+".json";
 }
-void ApplyFrameInterpolation(bool enabled, bool cpu_vertices) {
+void ApplyFrameInterpolation(bool requested, bool cpu_vertices) {
+    // 60 FPS presentation replays a single eye. In side-by-side 3D the game's own
+    // stereo frames are shown at 30 FPS; the saved preference returns with 3D off.
+    const bool enabled=requested && !Stereo::Supported(PlayerSettings::stereo_mode.load());
     CpuInterpolation::enabled.store(cpu_vertices);
     CameraMidpoint::enabled=enabled;
     CameraMidpoint::present_60=enabled;
@@ -106,8 +110,8 @@ void ApplyFrameInterpolation(bool enabled, bool cpu_vertices) {
         PlayerSettings::set_vsync.store(1);
         PlayerSettings::set_hardware_shaders.store(CpuInterpolation::Enabled() ? 0 : 1);
     }
-    LOG_INFO(Render_Vulkan, "Interpolation settings: enabled={} vertex_processing={}",
-             enabled, cpu_vertices ? "CPU" : "GPU");
+    LOG_INFO(Render_Vulkan, "Interpolation settings: enabled={} requested={} vertex_processing={}",
+             enabled, requested, cpu_vertices ? "CPU" : "GPU");
 }
 void ApplyPresentationSettings(const Settings& settings) {
     ApplyFrameInterpolation(settings.interpolation_60fps, settings.interpolation_cpu_vertices);
@@ -195,6 +199,9 @@ std::vector<std::string> text_input;
 std::vector<std::pair<int, bool>> key_input;
 float wheel_x{}, wheel_y{};
 ImVec2 panel_position{}, panel_size{};
+// Full frame width of the last GUI draw, used to map side-by-side 3D pointer
+// positions back into the GUI's mono space before hit testing.
+std::atomic<unsigned> gui_frame_width{0};
 ImVec2 editor_position{}, editor_size{};
 std::array<bool, 2> pointer_held{}, panel_owned{};
 double Now() {
@@ -222,6 +229,7 @@ void KeyInput(int key, bool down) {
     if (key_input.size() < 256) key_input.emplace_back(key, down);
 }
 bool Pointer(float x, float y, int button, bool down) {
+    x = Stereo::FromFrame(Stereo::presented.load(), gui_frame_width.load(), x);
     std::scoped_lock lock{input_mutex};
     const bool visible = presentation_available.load() && overlay_visible.load();
     const auto hit=[&](ImVec2 p,ImVec2 s){return x>=p.x && y>=p.y && x<p.x+s.x && y<p.y+s.y;};
@@ -402,6 +410,7 @@ struct Overlay::Impl {
     bool resize_settings_window=false;
     int settings_size_step=0;
     bool editing_settings_size=false;
+    int interpolation_stereo_mode=-1; // Stereo mode ApplyFrameInterpolation last saw.
     Notebook::Settings notebook;
     Timing timing;
     QString directory;
@@ -586,6 +595,17 @@ Overlay::~Overlay() {
 void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                    unsigned width, unsigned height) {
     auto& state = *impl;
+    // In side-by-side 3D the GUI is laid out in the same mono space as the
+    // game composition and drawn into both eyes at screen depth.
+    const int presented_stereo=Stereo::presented.load();
+    const unsigned frame_width=width;
+    gui_frame_width.store(frame_width);
+    width=Stereo::MonoWidth(presented_stereo,frame_width);
+    if(const int mode=PlayerSettings::stereo_mode.load();mode!=state.interpolation_stereo_mode) {
+        if(state.interpolation_stereo_mode>=0 || Stereo::Supported(mode))
+            ApplyFrameInterpolation(state.settings.interpolation_60fps,state.settings.interpolation_cpu_vertices);
+        state.interpolation_stereo_mode=mode;
+    }
     if(const int hidden=HudAdjustments::minimap_visibility_request.exchange(-1);hidden>=0) {
         state.settings.player_hud.hide_minimap=hidden!=0;
         state.status=state.settings.Save(state.directory+"presentation.json")?"Minimap visibility saved":"Minimap visibility save FAILED";
@@ -742,6 +762,8 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         };
         const auto interpolation_control=[&]() {
             ImGui::TextUnformatted("Frame rate");
+            if(Stereo::Supported(PlayerSettings::stereo_mode.load()))
+                ImGui::TextWrapped("3D is on: the game runs at its original 30 FPS. Your choice below returns when 3D is turned off.");
             int method = !state.settings.interpolation_60fps ? 0 :
                 state.settings.interpolation_cpu_vertices ? 1 : 2;
             bool changed = ImGui::RadioButton("Original", &method, 0);
@@ -809,6 +831,31 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     "Graphics settings saved":"Graphics settings save FAILED";
                 if(inspection_paused.load())step_requested.store(true);
             }
+        };
+#endif
+#ifndef __ANDROID__
+        [[maybe_unused]] const auto stereo_controls=[&]() {
+            ImGui::SeparatorText("3D");
+            int mode=PlayerSettings::stereo_mode.load();
+            if(!Stereo::Supported(mode))mode=int(Stereo::Mode::Off);
+            if(ImGui::Combo("3D mode",&mode,"Off\0Side-by-side (half width)\0Side-by-side (full width)\0"))
+                PlayerSettings::set_stereo_mode.store(mode);
+            hover_help("Renders the game's real left and right eyes next to each other.\n\n"
+                "Half width: for 3D TVs, monitors and projectors set to Side-by-Side. Use fullscreen.\n"
+                "Full width: each eye keeps its own shape, for VR headsets and phone viewers.\n\n"
+                "While 3D is on the game runs at its original 30 FPS.");
+            ImGui::BeginDisabled(mode==int(Stereo::Mode::Off));
+            int depth=PlayerSettings::stereo_depth.load();
+            if(ImGui::SliderInt("3D depth",&depth,Stereo::MinDepth,Stereo::MaxDepth,"%d%%",
+                   ImGuiSliderFlags_AlwaysClamp))
+                PlayerSettings::set_stereo_depth.store(depth);
+            hover_help("Same as the 3DS 3D slider. Lower values are easier on the eyes.");
+            ImGui::SameLine();
+            if(ImGui::Button("Reset depth"))PlayerSettings::set_stereo_depth.store(Stereo::DefaultDepth);
+            bool swap=PlayerSettings::stereo_swap_eyes.load()!=0;
+            if(ImGui::Checkbox("Swap eyes",&swap))PlayerSettings::set_stereo_swap_eyes.store(swap);
+            hover_help("Use if the depth looks inside-out, or for cross-eyed free viewing.");
+            ImGui::EndDisabled();
         };
 #endif
         const auto bloom_control = [&]() {
@@ -1220,6 +1267,10 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 interpolation_control();
                 camera_zoom_control();
                 actor_distance_control();
+#ifndef __ANDROID__
+                stereo_controls();
+                ImGui::Separator();
+#endif
                 int factor=resolution.load();
                 if(ImGui::SliderInt("Internal resolution",&factor,1,9,"%dx"))set_resolution.store(factor);
                 bloom_control();
@@ -1332,7 +1383,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         else {
         if(ImGui::BeginTabBar("Editor settings")) {
         if(ImGui::BeginTabItem("General")){general_controls();ImGui::EndTabItem();}
-        if(ImGui::BeginTabItem("Graphics")){interpolation_control();actor_distance_control();fog_control();photo_control();depth_of_field_control();ambient_occlusion_control();ImGui::EndTabItem();}
+        if(ImGui::BeginTabItem("Graphics")){interpolation_control();actor_distance_control();fog_control();photo_control();depth_of_field_control();ambient_occlusion_control();stereo_controls();ImGui::EndTabItem();}
         if(ImGui::BeginTabItem("Camera")) {
         if(ImGui::CollapsingHeader("Live game camera")) {
             bool inspect=CameraLive::enabled.load();
@@ -1514,7 +1565,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         }
         if(state.settings.widescreen) {
             ImGui::Text("Top-screen draws corrected last frame: %u",Widescreen::corrected_draws.load());
-            if(!Widescreen::supported_layout.load()) ImGui::TextWrapped("Requires a landscape top screen with stereoscopic 3D disabled.");
+            if(!Widescreen::supported_layout.load()) ImGui::TextWrapped("Requires a landscape top screen with stereoscopic 3D off or side-by-side.");
             ImGui::TextWrapped("Keeps HUD and text centered at their original proportions. Check scene edges, menus and transitions; some full-screen effects may need exceptions.");
         }
         bool zoom_changed = ImGui::SliderFloat("Camera zoom out (experimental)",
@@ -1533,7 +1584,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         if(state.settings.camera_zoom_out > 1.f) {
             ImGui::TextWrapped("Widens the world view; 1.00x restores the original FOV. Experimental depth-based filtering may miss effects or affect some UI. Objects may disappear near the edges.");
             if(!Widescreen::supported_layout.load())
-                ImGui::TextWrapped("Requires a landscape top screen with stereoscopic 3D disabled.");
+                ImGui::TextWrapped("Requires a landscape top screen with stereoscopic 3D off or side-by-side.");
         }
         if(ImGui::CollapsingHeader("Minimap")) {
             bool changed=ImGui::Checkbox("Show minimap",&state.settings.minimap);
@@ -3006,9 +3057,48 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
     ImGui::Render();
     text_input_active.store(overlay_visible.load() && io.WantTextInput);
     const vk::RenderPassBeginInfo begin{.renderPass = state.renderpass, .framebuffer = framebuffer,
-        .renderArea = {{0, 0}, {width, height}}};
+        .renderArea = {{0, 0}, {frame_width, height}}};
     command.beginRenderPass(begin, vk::SubpassContents::eInline);
-    ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), command);
+    auto* draw_data=ImGui::GetDrawData();
+    if(Stereo::Supported(presented_stereo) && draw_data && draw_data->CmdListsCount>0) {
+        // Map each list into the left eye and a clone into the right eye, then
+        // submit one draw so the backend uploads a single vertex buffer.
+        std::vector<ImDrawList*> right_eye;
+        right_eye.reserve(draw_data->CmdListsCount);
+        const auto map=[&](ImDrawList& list,unsigned eye) {
+            const auto e=Stereo::EyeTransform(presented_stereo,frame_width,eye);
+            for(auto& v:list.VtxBuffer)v.pos.x=Stereo::ToEye(e,v.pos.x);
+            for(auto& cmd:list.CmdBuffer) {
+                cmd.ClipRect.x=Stereo::ToEye(e,cmd.ClipRect.x);
+                cmd.ClipRect.z=Stereo::ToEye(e,cmd.ClipRect.z);
+            }
+        };
+        const int lists=draw_data->CmdListsCount;
+        for(int i=0;i<lists;++i) {
+            auto* clone=draw_data->CmdLists[i]->CloneOutput();
+            map(*draw_data->CmdLists[i],0);
+            map(*clone,1);
+            right_eye.push_back(clone);
+        }
+        const int vertices=draw_data->TotalVtxCount,indices=draw_data->TotalIdxCount;
+        const ImVec2 display_pos=draw_data->DisplayPos,display_size=draw_data->DisplaySize;
+        // Clones carry no write cursor, so append them directly; each is an
+        // exact copy, which doubles the totals.
+        for(auto* clone:right_eye)draw_data->CmdLists.push_back(clone);
+        draw_data->CmdListsCount=draw_data->CmdLists.Size;
+        draw_data->TotalVtxCount=vertices*2;draw_data->TotalIdxCount=indices*2;
+        draw_data->DisplayPos=ImVec2(0,0);
+        draw_data->DisplaySize=ImVec2(float(frame_width),float(height));
+        ImGui_ImplVulkan_RenderDrawData(draw_data,command);
+        // Leave the context's draw data pointing only at lists it owns.
+        draw_data->CmdLists.resize(lists);
+        draw_data->CmdListsCount=lists;
+        draw_data->TotalVtxCount=vertices;draw_data->TotalIdxCount=indices;
+        draw_data->DisplayPos=display_pos;draw_data->DisplaySize=display_size;
+        for(auto* clone:right_eye)IM_DELETE(clone);
+    } else {
+        ImGui_ImplVulkan_RenderDrawData(draw_data,command);
+    }
     command.endRenderPass();
 }
 void Overlay::Presented() {
