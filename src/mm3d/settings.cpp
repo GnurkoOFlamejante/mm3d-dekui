@@ -378,6 +378,16 @@ bool Settings::Load(const QString& path) {
         object.value("ambient_occlusion").toBool(false),
         float(object.value("ambient_occlusion_strength").toDouble(.6)),
         float(object.value("ambient_occlusion_radius").toDouble(40))});
+    ray_tracing = RayTracing::Sanitize({
+        object.value("ray_tracing").toBool(false),
+        float(object.value("ray_tracing_shadows").toDouble(.6)),
+        float(object.value("ray_tracing_occlusion").toDouble(.4)),
+        float(object.value("ray_tracing_radius").toDouble(80))});
+    reflections = Reflections::Sanitize({
+        object.value("reflections").toBool(false),
+        float(object.value("reflections_strength").toDouble(.5)),
+        float(object.value("reflections_distance").toDouble(1500)),
+        object.value("reflections_floors_only").toBool(true)});
     depth_of_field = DepthOfField::Sanitize({
         object.value("depth_of_field").toBool(false),
         float(object.value("depth_of_field_focus").toDouble(600)),
@@ -470,6 +480,10 @@ bool Settings::Save(const QString& path) const {
         {"hd_pictograph_photos", hd_pictograph_photos},
         {"ambient_occlusion", ambient_occlusion.enabled},
         {"ambient_occlusion_strength", ambient_occlusion.strength}, {"ambient_occlusion_radius", ambient_occlusion.radius},
+        {"reflections", reflections.enabled}, {"reflections_strength", reflections.strength},
+        {"reflections_distance", reflections.distance}, {"reflections_floors_only", reflections.floors_only},
+        {"ray_tracing", ray_tracing.enabled}, {"ray_tracing_shadows", ray_tracing.shadows},
+        {"ray_tracing_occlusion", ray_tracing.occlusion}, {"ray_tracing_radius", ray_tracing.radius},
         {"depth_of_field", depth_of_field.enabled}, {"depth_of_field_focus", depth_of_field.focus},
         {"depth_of_field_transition", depth_of_field.transition}, {"depth_of_field_strength", depth_of_field.strength}, {"interpolation_60fps", interpolation_60fps}, {"red_potion_hearts", red_potion_hearts}, {"blue_potion_hearts", blue_potion_hearts}, {"bottled_fairy_hearts", bottled_fairy_hearts}, {"widescreen", widescreen}, {"camera_zoom_out", camera_zoom_out}, {"game_camera_fov", game_camera_fov}, {"cutscene_camera_fov", cutscene_camera_fov}, {"restoration_hud_scale", restoration_hud_scale}, {"minigame_hud_x",minigame_hud.x},{"minigame_hud_y",minigame_hud.y},{"minigame_hud_scale",minigame_hud.scale},{"magic_shadow_enabled",magic_border.shadow_enabled},{"magic_shadow_size",magic_border.shadow_size},{"magic_shadow_opacity",magic_border.shadow_opacity},{"magic_border_enabled",magic_border.enabled},{"magic_border_thickness",magic_border.thickness},{"magic_border_r",magic_border.color[0]},{"magic_border_g",magic_border.color[1]},{"magic_border_b",magic_border.color[2]}, {"magic_bar_y", magic_bar_y}, {"magic_bar_height", magic_bar_height}, {"dpad_y", dpad_y},
         {"minimap", minimap}, {"minimap_scale", minimap_scale}, {"minimap_opacity", minimap_opacity},

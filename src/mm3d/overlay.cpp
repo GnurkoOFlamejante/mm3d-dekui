@@ -130,6 +130,8 @@ void ApplyPresentationSettings(const Settings& settings) {
     Fog::disabled.store(settings.disable_fog);
     DepthOfField::Apply(settings.depth_of_field);
     AmbientOcclusion::Apply(settings.ambient_occlusion);
+    Reflections::Apply(settings.reflections);
+    RayTracing::Apply(settings.ray_tracing);
     ClassicSaving::enabled.store(settings.classic_saving);
     ClassicDoubleTime::enabled.store(settings.classic_double_time);
     OwlSword::enabled.store(settings.sword_activate_owls);
@@ -834,6 +836,57 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         };
 #endif
 #ifndef __ANDROID__
+        [[maybe_unused]] const auto reflections_control=[&]() {
+            auto& o=state.settings.reflections;
+            bool changed=ImGui::Checkbox("Reflections (experimental)",&o.enabled);
+            hover_help("Screen-space reflections on floors and water. Only things already on screen can be reflected, "
+                "so reflections fade near the screen edges. Requires Vulkan. Reduces performance, especially at high resolutions.");
+            if(o.enabled) {
+                changed|=ImGui::SliderFloat("Reflection strength",&o.strength,0.f,1.f,"%.2f");
+                changed|=ImGui::SliderFloat("Reflection distance",&o.distance,200.f,6000.f,"%.0f");
+                hover_help("How far a reflected ray may travel. Longer distances reflect more of the scene and cost more.");
+                changed|=ImGui::Checkbox("Floors and water only",&o.floors_only);
+                hover_help("Turn off to let walls and other surfaces reflect at grazing angles too.");
+                if(ImGui::Button("Reset reflections")){o=Reflections::Options{};o.enabled=true;changed=true;}
+            }
+            if(changed) {
+                Reflections::Apply(o);
+                state.status=state.settings.Save(state.directory+"presentation.json")?
+                    "Graphics settings saved":"Graphics settings save FAILED";
+                if(inspection_paused.load())step_requested.store(true);
+            }
+        };
+        [[maybe_unused]] const auto ray_tracing_control=[&]() {
+            auto& o=state.settings.ray_tracing;
+            const bool supported=RayTracing::supported.load();
+            ImGui::BeginDisabled(!supported);
+            bool changed=ImGui::Checkbox("Ray tracing (experimental)",&o.enabled);
+            ImGui::EndDisabled();
+            // Ray tracing reads scene vertices from the CPU vertex path.
+            if(changed && o.enabled)PlayerSettings::set_hardware_shaders.store(0);
+            hover_help("Hardware ray-traced shadows from the game's sun or main light, and ray-traced ambient occlusion. "
+                "Unlike screen-space effects, objects off screen can cast shadows. Needs a GPU with ray tracing "
+                "(NVIDIA RTX, AMD RX 6000 or newer) and Hardware shaders turned off. Reduces performance.");
+            if(!supported)help_text("Your GPU or driver does not support Vulkan ray queries.");
+            if(o.enabled && supported) {
+                if(PlayerSettings::hardware_shaders.load()!=0)
+                    help_text("Turn off Hardware shaders: ray tracing needs the scene's vertices on the CPU.");
+                changed|=ImGui::SliderFloat("Ray-traced shadows",&o.shadows,0.f,1.f,"%.2f");
+                changed|=ImGui::SliderFloat("Ray-traced occlusion",&o.occlusion,0.f,1.f,"%.2f");
+                changed|=ImGui::SliderFloat("Occlusion reach",&o.radius,10.f,400.f,"%.0f");
+                hover_help("How far occlusion rays travel. Larger values darken more of the scene.");
+                if(ImGui::Button("Reset ray tracing")){o=RayTracing::Options{};o.enabled=true;changed=true;}
+                const unsigned triangles=RayTracing::last_triangles.load();
+                ImGui::TextDisabled("Scene: %u triangles. Light for shadows: %s", triangles,
+                    RayTracing::last_light.load()?"found":"not found");
+            }
+            if(changed) {
+                RayTracing::Apply(o);
+                state.status=state.settings.Save(state.directory+"presentation.json")?
+                    "Graphics settings saved":"Graphics settings save FAILED";
+                if(inspection_paused.load())step_requested.store(true);
+            }
+        };
         [[maybe_unused]] const auto stereo_controls=[&]() {
             ImGui::SeparatorText("3D");
             int mode=PlayerSettings::stereo_mode.load();
@@ -1276,6 +1329,10 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 bloom_control();
                 fog_control();
                 photo_control();
+#ifndef __ANDROID__
+                reflections_control();
+                ray_tracing_control();
+#endif
                 bool sync=vsync.load()!=0;
                 if(ImGui::Checkbox("VSync",&sync))set_vsync.store(sync);
                 bool disk=cache.load()!=0;
@@ -1383,7 +1440,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         else {
         if(ImGui::BeginTabBar("Editor settings")) {
         if(ImGui::BeginTabItem("General")){general_controls();ImGui::EndTabItem();}
-        if(ImGui::BeginTabItem("Graphics")){interpolation_control();actor_distance_control();fog_control();photo_control();depth_of_field_control();ambient_occlusion_control();stereo_controls();ImGui::EndTabItem();}
+        if(ImGui::BeginTabItem("Graphics")){interpolation_control();actor_distance_control();fog_control();photo_control();depth_of_field_control();ambient_occlusion_control();reflections_control();ray_tracing_control();stereo_controls();ImGui::EndTabItem();}
         if(ImGui::BeginTabItem("Camera")) {
         if(ImGui::CollapsingHeader("Live game camera")) {
             bool inspect=CameraLive::enabled.load();

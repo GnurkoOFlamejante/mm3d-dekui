@@ -4,6 +4,7 @@
 #include <vector>
 #include "mm3d/depth_of_field.h"
 #include "mm3d/ambient_occlusion.h"
+#include "mm3d/reflections.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 namespace Vulkan {class Instance;class Scheduler;class RenderManager;class DescriptorUpdateQueue;}
 namespace MM3D {
@@ -23,7 +24,8 @@ public:
         float scale;
         std::array<float,4> viewport{}; // world viewport, which can extend beyond the sampled rect
     };
-    bool Process(unsigned slot,const Input&,const DepthOfField::Depth&,DepthOfField::Options,AmbientOcclusion::Options = {});
+    bool Process(unsigned slot,const Input&,const DepthOfField::Depth&,DepthOfField::Options,
+                 AmbientOcclusion::Options = {},Reflections::Options = {});
 private:
     struct Target {vk::Image image{};vk::DeviceMemory memory{};vk::ImageView view{};unsigned w{},h{};};
     void Destroy(Target&);

@@ -569,7 +569,27 @@ int main(int argc, char** argv) {
                 !settings.disable_fairy_drops&&!settings.disable_magic_drops&&!settings.disable_ammo_pickups&&
                 !settings.lose_rupees_on_death&&!settings.world_ends_on_death&&!settings.advance_six_hours_on_death,"difficulty modifiers default off");
         Require(!settings.fast_time,"fast time defaults off");
-        Require(!settings.depth_of_field.enabled&&!settings.ambient_occlusion.enabled,"scene effects default off");
+        Require(!settings.depth_of_field.enabled&&!settings.ambient_occlusion.enabled&&!settings.reflections.enabled&&
+                !settings.ray_tracing.enabled,
+                "scene effects default off");
+        {
+            namespace R=MM3D::Reflections;
+            const std::array<float,4> proj{2.f,-1.2f,.1f,-.05f};
+            const auto v=R::Unproject({.3f,-.4f},700.f,proj);
+            const auto back=R::Project(v,proj);
+            Require(std::abs(back[0]-.3f)<1e-4f&&std::abs(back[1]+.4f)<1e-4f&&std::abs(back[2]-700.f)<1e-2f,
+                    "reflection projection inverts camera reconstruction");
+            const auto mirrored=R::Reflect({0.f,-.6f,-.8f},{0.f,1.f,0.f});
+            Require(std::abs(mirrored[1]-.6f)<1e-6f&&std::abs(mirrored[2]+.8f)<1e-6f,"rays mirror off floors");
+            const R::Options floors{true,1.f,1500.f,true},all{true,1.f,1500.f,false};
+            const R::Vec3 grazing{0.f,-.2f,-.98f},down{0.f,-1.f,0.f};
+            Require(R::Weight(grazing,{0.f,1.f,0.f},1.f,floors)>R::Weight(down,{0.f,1.f,0.f},1.f,floors),
+                    "grazing angles reflect more than looking straight down");
+            Require(R::Weight(grazing,{1.f,0.f,0.f},0.f,floors)==0&&R::Weight(grazing,{1.f,0.f,0.f},0.f,all)>0,
+                    "walls reflect only when floors-only is off");
+            const auto safe=R::Sanitize({true,9.f,1.f,true});
+            Require(safe.strength==1.f&&safe.distance==200.f,"invalid reflection controls are bounded");
+        }
         {
             auto p=MM3D::CameraMidpoint::Identity();
             p[0]={0,2,0,0};p[1]={-1.2,0,0,0};p[2]={0,0,1.0005,5.0025};p[3]={0,0,-1,0};
@@ -594,6 +614,8 @@ int main(int argc, char** argv) {
         }
         settings.depth_of_field={true,800.f,1600.f,2.f};
         settings.ambient_occlusion={true,.75f,60.f};
+        settings.reflections={true,.7f,2500.f,false};
+        settings.ray_tracing={true,.3f,.8f,120.f};
         Require(settings.player_hud.banner_y==0,"location banner uses editor position by default");
         Require(settings.player_hud.magic_width==1.04f,"fresh magic width uses arranged layout");
         settings.player_hud.magic_width=1.75f;
@@ -660,6 +682,10 @@ int main(int argc, char** argv) {
                 "depth of field controls persist");
         Require(loaded.ambient_occlusion.enabled&&loaded.ambient_occlusion.strength==.75f&&
                 loaded.ambient_occlusion.radius==60.f,"ambient occlusion controls persist");
+        Require(loaded.reflections.enabled&&loaded.reflections.strength==.7f&&
+                loaded.reflections.distance==2500.f&&!loaded.reflections.floors_only,"reflection controls persist");
+        Require(loaded.ray_tracing.enabled&&loaded.ray_tracing.shadows==.3f&&loaded.ray_tracing.occlusion==.8f&&
+                loaded.ray_tracing.radius==120.f,"ray tracing controls persist");
         const auto photo=loaded.inventory_menu.gear.poses[MM3D::GearMenu::Photo];
         Require(photo.x==100&&photo.y==15&&photo.scale==.5f,"photo placement persists");
         Require(loaded.file_select.entrance_ease==2.75f,"file entrance ease persists");

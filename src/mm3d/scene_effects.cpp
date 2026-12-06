@@ -22,6 +22,7 @@ layout(push_constant) uniform Params {
     vec4 projection; // rotated PICA perspective: p01, p10, p02, p12
     vec4 ao; // strength, world radius, unused, unused
     vec4 viewport;
+    vec4 ssr; // strength, max ray distance, floors only, unused
 } p;
 float distance_at(ivec2 at) {
     float z=texelFetch(depth_image,at,0).r;
@@ -36,9 +37,8 @@ vec3 position_at(ivec2 at) {
                 (ndc.x+p.projection.z)/p.projection.x*d,-d);
 }
 ivec2 bounded(ivec2 at) {return clamp(at,p.rect.xy,p.rect.xy+p.rect.zw-1);}
-float occlusion_at(ivec2 at,float d) {
-    if(p.ao.x<=0.0 || d>=1e7)return 1.0;
-    vec3 center=position_at(at);
+// Camera-space normal facing the camera, or zero where it cannot be found.
+vec3 normal_at(ivec2 at,vec3 center) {
     // Choose the closer-depth derivative on each axis at silhouettes.
     vec3 left=center-position_at(bounded(at-ivec2(1,0)));
     vec3 right=position_at(bounded(at+ivec2(1,0)))-center;
@@ -47,8 +47,75 @@ float occlusion_at(ivec2 at,float d) {
     vec3 dx=abs(left.z)<abs(right.z)?left:right;
     vec3 dy=abs(down.z)<abs(up.z)?down:up;
     vec3 n=cross(dx,dy);
-    if(dot(n,n)<1e-12)return 1.0;
+    if(dot(n,n)<1e-12)return vec3(0.0);
     n=normalize(n);if(n.z<0.0)n=-n;
+    return n;
+}
+// Inverse of position_at: attachment pixel and distance of a camera-space point.
+vec3 project_point(vec3 v) {
+    float d=-v.z;
+    vec2 ndc=vec2(v.y/d*p.projection.x-p.projection.z,v.x/d*p.projection.y-p.projection.w);
+    return vec3((ndc+1.0)*0.5*p.viewport.zw+p.viewport.xy-0.5,d);
+}
+float march_noise(vec2 v) {return fract(52.9829189*fract(dot(v,vec2(0.06711056,0.00583715))));}
+// Screen-space reflection: rgb is the reflected colour, a its blend weight.
+vec4 reflection_at(ivec2 at,float d) {
+    if(p.ssr.x<=0.0 || d>=1e7)return vec4(0.0);
+    vec3 origin=position_at(at);
+    vec3 n=normal_at(at,origin);
+    if(n==vec3(0.0))return vec4(0.0);
+    // Camera space is y-up; floors and water face up even with the camera pitched.
+    float facing=p.ssr.z>0.5?clamp((n.y-0.55)/0.3,0.0,1.0):1.0;
+    if(facing<=0.0)return vec4(0.0);
+    vec3 view=normalize(origin);
+    float c=clamp(-dot(view,n),0.0,1.0);
+    float fresnel=0.04+0.96*pow(1.0-c,5.0);
+    float weight=clamp(p.ssr.x*(0.25+0.75*fresnel)*facing,0.0,1.0);
+    vec3 ray=reflect(view,n);
+    float len=p.ssr.y;
+    if(ray.z>0.0)len=min(len,(-1.0-origin.z)/ray.z); // stay in front of the camera
+    if(len<=1.0)return vec4(0.0);
+    vec3 s0=project_point(origin),s1=project_point(origin+ray*len);
+    // Only march the part of the ray that stays inside the scene rectangle.
+    vec2 dir=s1.xy-s0.xy;
+    vec2 lo=vec2(p.rect.xy),hi=vec2(p.rect.xy+p.rect.zw)-1.0;
+    float tmax=1.0;
+    if(dir.x>0.0)tmax=min(tmax,(hi.x-s0.x)/dir.x);else if(dir.x<0.0)tmax=min(tmax,(lo.x-s0.x)/dir.x);
+    if(dir.y>0.0)tmax=min(tmax,(hi.y-s0.y)/dir.y);else if(dir.y<0.0)tmax=min(tmax,(lo.y-s0.y)/dir.y);
+    if(tmax<=0.0 || length(dir)*tmax<2.0)return vec4(0.0);
+    const int steps=32;
+    float jitter=march_noise(vec2(at));
+    float previous=0.0,previous_d=s0.z;
+    for(int i=1;i<=steps;++i) {
+        float t=tmax*(float(i)-1.0+jitter)/float(steps);
+        vec2 xy=mix(s0.xy,s1.xy,t);
+        float ray_d=1.0/mix(1.0/s0.z,1.0/s1.z,t);
+        if(distance(xy,s0.xy)<1.5){previous=t;previous_d=ray_d;continue;}
+        float scene_d=distance_at(ivec2(round(xy)));
+        // Accept a hit within the depth this step covered, so long rays don't skip surfaces.
+        if(ray_d>scene_d && ray_d-scene_d<max(max(25.0,scene_d*0.03),abs(ray_d-previous_d)*1.5)) {
+            float a=previous,b=t;
+            for(int j=0;j<4;++j) {
+                float m=(a+b)*0.5;
+                vec2 mxy=mix(s0.xy,s1.xy,m);
+                if(1.0/mix(1.0/s0.z,1.0/s1.z,m)>distance_at(ivec2(round(mxy))))b=m;else a=m;
+            }
+            vec2 hit=mix(s0.xy,s1.xy,b);
+            vec2 rel=(hit-lo)/max(hi-lo,vec2(1.0));
+            vec2 edge=smoothstep(0.0,0.08,rel)*smoothstep(0.0,0.08,1.0-rel);
+            float fade=edge.x*edge.y*(1.0-smoothstep(0.75,1.0,b));
+            vec2 size=vec2(textureSize(color_image,0));
+            return vec4(textureLod(color_image,(hit+0.5)/size,0).rgb,weight*fade);
+        }
+        previous=t;previous_d=ray_d;
+    }
+    return vec4(0.0);
+}
+float occlusion_at(ivec2 at,float d) {
+    if(p.ao.x<=0.0 || d>=1e7)return 1.0;
+    vec3 center=position_at(at);
+    vec3 n=normal_at(at,center);
+    if(n==vec3(0.0))return 1.0;
     vec2 pixels=min(vec2(32.0*p.lens.w),
         abs(p.projection.xy)*p.viewport.zw*0.5*p.ao.y/max(d,1.0));
     float occlusion=0.0;
@@ -73,7 +140,10 @@ void main() {
     float d=distance_at(at);
     float radius=p.lens.z*smoothstep(p.lens.x,p.lens.x+p.lens.y,d);
     float ao=occlusion_at(at,d);
-    if(radius<0.25) {imageStore(output_image,at,vec4(center.rgb*ao,center.a));return;}
+    vec4 reflection=reflection_at(at,d);
+    if(radius<0.25) {
+        imageStore(output_image,at,vec4(mix(center.rgb,reflection.rgb,reflection.a)*ao,center.a));return;
+    }
     vec2 size=vec2(textureSize(color_image,0));
     vec3 sum=center.rgb*2.0;float weight=2.0;
     for(int i=0;i<16;++i) {
@@ -86,11 +156,13 @@ void main() {
         float w=smoothstep(d-max(20.0,d*0.05),d,other);
         sum+=textureLod(color_image,(pos+0.5)/size,0).rgb*w;weight+=w;
     }
-    imageStore(output_image,at,vec4(sum/weight*ao,center.a));
+    // Out-of-focus reflections fade with the blur rather than staying sharp.
+    vec3 blurred=mix(sum/weight,reflection.rgb,reflection.a*(1.0-smoothstep(0.25,2.0,radius)));
+    imageStore(output_image,at,vec4(blurred*ao,center.a));
 }
 )glsl";
-struct Params {std::array<int,4> rect;std::array<float,4> depth,lens,projection,ao,viewport;};
-static_assert(sizeof(Params)==96);
+struct Params {std::array<int,4> rect;std::array<float,4> depth,lens,projection,ao,viewport,ssr;};
+static_assert(sizeof(Params)==112); // within the 128-byte push constant minimum
 }
 SceneEffects::SceneEffects(const Vulkan::Instance& i,Vulkan::Scheduler& s,
         Vulkan::RenderManager& m,Vulkan::DescriptorUpdateQueue& u):instance(i),scheduler(s),manager(m),updates(u) {}
@@ -131,9 +203,12 @@ void SceneEffects::Initialize() {
     pipeline=result.value;
 }
 bool SceneEffects::Process(unsigned slot,const Input& in,const DepthOfField::Depth& depth,
-                                 DepthOfField::Options options,AmbientOcclusion::Options ao) {
+                                 DepthOfField::Options options,AmbientOcclusion::Options ao,
+                                 Reflections::Options reflections) {
     options=DepthOfField::Sanitize(options);ao=AmbientOcclusion::Sanitize(ao);
-    if(((!options.enabled||options.strength==0)&&(!ao.enabled||ao.strength==0))||slot>=targets.size()||!in.color||!in.depth||
+    reflections=Reflections::Sanitize(reflections);
+    const bool reflect=reflections.enabled&&reflections.strength>0;
+    if(((!options.enabled||options.strength==0)&&(!ao.enabled||ao.strength==0)&&!reflect)||slot>=targets.size()||!in.color||!in.depth||
        !in.color_view||!in.depth_view||!in.width||!in.height||in.width>8192||in.height>8192||
        in.rect[0]<0||in.rect[1]<0||in.rect[2]<=0||in.rect[3]<=0||
        unsigned(in.rect[0]+in.rect[2])>in.width||unsigned(in.rect[1]+in.rect[3])>in.height||
@@ -171,7 +246,8 @@ bool SceneEffects::Process(unsigned slot,const Input& in,const DepthOfField::Dep
         {options.focus,options.transition,(options.enabled?options.strength:0.f)*in.scale,in.scale},depth.projection,
         {ao.enabled?ao.strength:0.f,ao.radius,0.f,0.f},
         in.viewport[2]>0&&in.viewport[3]>0?in.viewport:
-            std::array<float,4>{float(in.rect[0]),float(in.rect[1]),float(in.rect[2]),float(in.rect[3])}};
+            std::array<float,4>{float(in.rect[0]),float(in.rect[1]),float(in.rect[2]),float(in.rect[3])},
+        {reflect?reflections.strength:0.f,reflections.distance,reflections.floors_only?1.f:0.f,0.f}};
     scheduler.Record([in,params,set,fresh,out=t.image,layout=layout,pipeline=pipeline](vk::CommandBuffer cmd) {
         const auto barrier=[](vk::Image image,vk::ImageAspectFlags aspect,vk::AccessFlags src,vk::AccessFlags dst) {
             return vk::ImageMemoryBarrier{.srcAccessMask=src,.dstAccessMask=dst,
