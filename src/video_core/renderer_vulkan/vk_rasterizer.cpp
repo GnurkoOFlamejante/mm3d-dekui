@@ -45,6 +45,7 @@
 #include <chrono>
 #include "mm3d/widescreen.h"
 #include "mm3d/widescreen_probe.h"
+#include "mm3d/stereo.h"
 #endif
 
 namespace Vulkan {
@@ -185,6 +186,9 @@ RasterizerVulkan::RasterizerVulkan(Memory::MemorySystem& memory, Pica::PicaCore&
     update_queue.AddImageSampler(utility_set, 1, 0, null_surface.ImageView(),
                                  null_sampler.Handle());
     update_queue.Flush();
+#ifdef ENABLE_MM3D_PRESENTATION
+    MM3D::RayTracing::supported.store(instance.IsRayQuerySupported());
+#endif
 }
 
 RasterizerVulkan::~RasterizerVulkan() {
@@ -806,7 +810,9 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     // post-processing is enabled, so the effect can run before the HUD.
     bool dof_depth=false;
 #ifdef ENABLE_MM3D_PRESENTATION
-    dof_depth=(MM3D::DepthOfField::enabled.load() || MM3D::AmbientOcclusion::enabled.load()) && using_color_fb && !shadow_rendering &&
+    dof_depth=(MM3D::DepthOfField::enabled.load() || MM3D::AmbientOcclusion::enabled.load() ||
+               MM3D::Reflections::enabled.load() || MM3D::RayTracing::enabled.load()) &&
+        using_color_fb && !shadow_rendering &&
         MM3D::Widescreen::IsTopViewport(regs.rasterizer.GetViewportRect().GetWidth(),
                                      regs.rasterizer.GetViewportRect().GetHeight());
 #endif
@@ -1320,6 +1326,33 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         const unsigned textures=unsigned(tex.texture0_enable)|(unsigned(tex.texture1_enable)<<1)|
             (unsigned(tex.texture2_enable)<<2);
         const bool sky=MM3D::CameraMidpoint::OpaqueSkyDome(regs.pipeline.num_vertices,projection,scene_model,textures);
+        // Ray tracing: collect every opaque perspective draw of the world pass. Needs
+        // CPU vertex processing; alpha-tested foliage and blended effects are skipped
+        // so they cannot cast solid quad shadows.
+        // A world-camera draw names the pass's depth buffer; other render targets
+        // drawn in between (shadow maps, menus) neither reset nor join it.
+        const auto depth_address=fb.GetDepthBufferPhysicalAddress();
+        const bool world_camera=world && MM3D::CameraMidpoint::WorldProjection(projection);
+        if(MM3D::RayTracing::enabled.load() && rt_capture.frame!=frame)rt_capture.Reset(frame,0);
+        if(MM3D::RayTracing::enabled.load() && world_camera && !screen && !sky &&
+           rt_capture.depth!=depth_address)rt_capture.Reset(frame,depth_address);
+        if(MM3D::RayTracing::enabled.load() && !screen && !sky && rt_capture.depth==depth_address) {
+            if(world_camera)rt_capture.projection=projection;
+            const auto& merger=regs.framebuffer.output_merger;
+            if(!accelerate && write_depth_fb && !merger.alpha_test.enable && !merger.alphablend_enable &&
+               !vertex_batch.empty() && MM3D::RayTracing::Perspective(vertex_batch))
+                rt_capture.AddTriangles(vertex_batch);
+            if(!regs.lighting.disable) {
+                for(unsigned i=0;i<=regs.lighting.max_light_index;++i) {
+                    const auto& light=regs.lighting.light[regs.lighting.light_enable.GetNum(i)];
+                    if(!light.config.directional)continue;
+                    const auto diffuse=light.diffuse.ToVec3f();
+                    rt_capture.AddLight({Pica::f16::FromRaw(light.x).ToFloat32(),
+                        Pica::f16::FromRaw(light.y).ToFloat32(),Pica::f16::FromRaw(light.z).ToFloat32()},
+                        diffuse.x*.3f+diffuse.y*.59f+diffuse.z*.11f);
+                }
+            }
+        }
         if(world && write_depth_fb && !sky && MM3D::CameraMidpoint::WorldProjection(projection) && !dof_scene.applied) {
             using CF=Pica::FramebufferRegs::CompareFunc;
             const auto compare=regs.framebuffer.output_merger.depth_test_func.Value();
@@ -1348,21 +1381,44 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(!depth_of_field)depth_of_field=std::make_unique<MM3D::SceneEffects>(
                     instance,scheduler,renderpass_cache,update_queue);
                 const auto options=MM3D::DepthOfField::Get();
-                depth_of_field->Process(0,{color.Image(),depth.Image(),color.FramebufferView(),depth.DepthView(),
-                    depth.Aspect(),size.width,size.height,{0,0,int(rect.right),int(rect.top)},float(framebuffer->Scale()),dof_scene.viewport},
-                    *dof_scene.transform,options,MM3D::AmbientOcclusion::Get());
+                const MM3D::SceneEffects::Input scene_input{color.Image(),depth.Image(),color.FramebufferView(),depth.DepthView(),
+                    depth.Aspect(),size.width,size.height,{0,0,int(rect.right),int(rect.top)},float(framebuffer->Scale()),dof_scene.viewport};
                 const auto it=prompt_layers.find("@camera_midpoint");
-                if(midpoint_world_frame==frame && it!=prompt_layers.end() && it->second->Visible()) {
+                const bool midpoint_layer=midpoint_world_frame==frame && it!=prompt_layers.end() && it->second->Visible();
+                // Ray-traced lighting runs first so the screen-space effects see its shadows.
+                const auto rt=MM3D::RayTracing::Get();
+                bool rt_built=false;
+                if(rt.enabled && instance.IsRayQuerySupported() && rt_capture.frame==frame &&
+                   rt_capture.depth==dof_scene.depth && rt_capture.projection) {
+                    if(!ray_tracing)ray_tracing=std::make_unique<MM3D::RayTracedLighting>(instance,scheduler,renderpass_cache);
+                    const auto triangles=rt_capture.ViewTriangles();
+                    MM3D::RayTracing::last_triangles.store(unsigned(triangles.size()/9));
+                    MM3D::RayTracing::last_light.store(rt_capture.light.has_value());
+                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles);
+                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,rt_capture.light,rt);
+                }
+                depth_of_field->Process(0,scene_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
+                    MM3D::Reflections::Get());
+                if(midpoint_layer) {
                     auto& layer=*it->second;const auto attachments=layer.Attachments();
-                    depth_of_field->Process(1,{attachments[0],attachments[1],layer.View(),layer.DepthSampleView(),
+                    const MM3D::SceneEffects::Input layer_input{attachments[0],attachments[1],layer.View(),layer.DepthSampleView(),
                         vk::ImageAspectFlagBits::eDepth|vk::ImageAspectFlagBits::eStencil,layer.Width(),layer.Height(),
                         {0,0,std::min(int(layer.Width()),int(rect.right)),std::min(int(layer.Height()),int(rect.top))},
-                        float(framebuffer->Scale()),dof_scene.viewport},*dof_scene.transform,options,MM3D::AmbientOcclusion::Get());
+                        float(framebuffer->Scale()),dof_scene.viewport};
+                    // The 60 FPS midpoint image reuses this frame's structure; its geometry is close enough.
+                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_capture.light,rt);
+                    depth_of_field->Process(1,layer_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
+                        MM3D::Reflections::Get());
                 }
+                // This pass is consumed; a later eye starts a fresh capture.
+                rt_capture.Reset(frame,0);
             }
         }
-    } else if((!MM3D::DepthOfField::enabled.load()&&!MM3D::AmbientOcclusion::enabled.load()) || inventory_owner)
+    } else if((!MM3D::DepthOfField::enabled.load()&&!MM3D::AmbientOcclusion::enabled.load()&&
+               !MM3D::Reflections::enabled.load()&&!MM3D::RayTracing::enabled.load()) || inventory_owner) {
         dof_scene={};
+        rt_capture.Reset(0,0);
+    }
 #endif
 
     // Begin rendering
@@ -3734,6 +3790,13 @@ bool RasterizerVulkan::AccelerateDisplayTransfer(const Pica::DisplayTransferConf
     }
     midpoint_scene_copies.Transfer(MM3D::guest_frames.load(),
         result?config.GetPhysicalInputAddress():0,config.GetPhysicalOutputAddress());
+    // In stereo 3D the game draws each eye in turn. Once the processed eye is
+    // copied out, re-arm scene effects so the next eye gets its own pass.
+    if(dof_scene.applied && config.GetPhysicalInputAddress()==dof_scene.color &&
+       MM3D::Stereo::Supported(static_cast<int>(Settings::values.render_3d.GetValue()))) {
+        dof_scene.applied=false;
+        dof_scene.transform.reset();
+    }
 #endif
     return result;
 }

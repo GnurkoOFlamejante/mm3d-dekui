@@ -16,7 +16,7 @@ namespace Vulkan {
  * @param stage The pipeline stage the shader will be used in.
  */
 std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stage,
-                             std::string_view premable = "");
+                             std::string_view premable = "", bool spirv_1_4 = false);
 
 /**
  * @brief Creates a vulkan shader module from SPIR-V bytecode.
@@ -26,6 +26,6 @@ std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stag
 vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device);
 
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
-                         std::string_view premable = "");
+                         std::string_view premable = "", bool spirv_1_4 = false);
 
 } // namespace Vulkan

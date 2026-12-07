@@ -404,7 +404,10 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceCustomBorderColorFeaturesEXT, vk::PhysicalDeviceIndexTypeUint8FeaturesEXT,
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT,
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT,
-        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+        vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR,
+        vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR,
+        vk::PhysicalDeviceAccelerationStructureFeaturesKHR,
+        vk::PhysicalDeviceRayQueryFeaturesKHR>();
     const vk::StructureChain properties_chain =
         physical_device
             .getProperties2<vk::PhysicalDeviceProperties2, vk::PhysicalDeviceDriverProperties,
@@ -422,7 +425,7 @@ bool Instance::CreateDevice() {
         return false;
     }
 
-    boost::container::static_vector<const char*, 13> enabled_extensions;
+    boost::container::static_vector<const char*, 24> enabled_extensions;
     const auto add_extension = [&](std::string_view extension, bool blacklist = false,
                                    std::string_view reason = "") -> bool {
         const auto result =
@@ -477,6 +480,33 @@ bool Instance::CreateDevice() {
     const bool has_fragment_shader_barycentric =
         add_extension(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME, is_moltenvk,
                       "the PerVertexKHR attribute is not supported by MoltenVK");
+    // Ray queries for DekUI's optional ray-traced lighting. Enabled only as a
+    // complete set: on Vulkan 1.1 acceleration structures depend on all of these.
+    static constexpr std::array ray_query_extensions{
+        VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_RAY_QUERY_EXTENSION_NAME,
+        VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
+        VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_KHR_SPIRV_1_4_EXTENSION_NAME,
+        VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME};
+#ifdef HAVE_LIBRETRO
+    const bool ray_query_available = false; // the frontend owns the device's extensions
+#else
+    const bool ray_query_available =
+        !is_moltenvk &&
+        std::all_of(ray_query_extensions.begin(), ray_query_extensions.end(), [&](const char* name) {
+            return std::find(available_extensions.begin(), available_extensions.end(),
+                             std::string_view{name}) != available_extensions.end();
+        }) &&
+        feature_chain.get<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR>().bufferDeviceAddress &&
+        feature_chain.get<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>().accelerationStructure &&
+        feature_chain.get<vk::PhysicalDeviceRayQueryFeaturesKHR>().rayQuery;
+#endif
+    if (ray_query_available) {
+        for (const char* name : ray_query_extensions) {
+            add_extension(name);
+        }
+    } else {
+        LOG_INFO(Render_Vulkan, "Ray queries unavailable; ray-traced lighting disabled");
+    }
 
     const auto family_properties = physical_device.getQueueFamilyProperties();
     if (family_properties.empty()) {
@@ -542,6 +572,9 @@ bool Instance::CreateDevice() {
         vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT{},
         vk::PhysicalDevicePipelineCreationCacheControlFeaturesEXT{},
         vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR{},
+        vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR{},
+        vk::PhysicalDeviceAccelerationStructureFeaturesKHR{},
+        vk::PhysicalDeviceRayQueryFeaturesKHR{},
     };
 
 #define PROP_GET(structName, prop, property) property = properties_chain.get<structName>().prop;
@@ -619,6 +652,19 @@ bool Instance::CreateDevice() {
                  fragment_shader_barycentric)
     } else {
         device_chain.unlink<vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR>();
+    }
+
+    if (ray_query_available) {
+        device_chain.get<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR>().bufferDeviceAddress = true;
+        device_chain.get<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>().accelerationStructure =
+            true;
+        device_chain.get<vk::PhysicalDeviceRayQueryFeaturesKHR>().rayQuery = true;
+        ray_query = true;
+    } else {
+        device_chain.unlink<vk::PhysicalDeviceBufferDeviceAddressFeaturesKHR>();
+        device_chain.unlink<vk::PhysicalDeviceAccelerationStructureFeaturesKHR>();
+        device_chain.unlink<vk::PhysicalDeviceRayQueryFeaturesKHR>();
+        ray_query = false;
     }
 
 #undef PROP_GET

@@ -161,7 +161,7 @@ bool InitializeCompiler() {
 } // Anonymous namespace
 
 std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stage,
-                             std::string_view premable) {
+                             std::string_view premable, bool spirv_1_4) {
     if (!InitializeCompiler()) {
         return {};
     }
@@ -176,8 +176,10 @@ std::vector<u32> CompileGLSL(std::string_view code, vk::ShaderStageFlagBits stag
     int pass_source_code_length = static_cast<int>(code.size());
 
     auto shader = std::make_unique<glslang::TShader>(lang);
+    // Ray queries need SPIR-V 1.4, which Vulkan 1.1 devices take via VK_KHR_spirv_1_4.
     shader->setEnvTarget(glslang::EShTargetSpv,
-                         glslang::EShTargetLanguageVersion::EShTargetSpv_1_3);
+                         spirv_1_4 ? glslang::EShTargetLanguageVersion::EShTargetSpv_1_4
+                                   : glslang::EShTargetLanguageVersion::EShTargetSpv_1_3);
     shader->setStringsWithLengths(&pass_source_code, &pass_source_code_length, 1);
     shader->setPreamble(premable.data());
 
@@ -236,8 +238,8 @@ vk::ShaderModule CompileSPV(std::span<const u32> code, vk::Device device) {
 }
 
 vk::ShaderModule Compile(std::string_view code, vk::ShaderStageFlagBits stage, vk::Device device,
-                         std::string_view premable) {
-    return CompileSPV(CompileGLSL(code, stage, premable), device);
+                         std::string_view premable, bool spirv_1_4) {
+    return CompileSPV(CompileGLSL(code, stage, premable, spirv_1_4), device);
 }
 
 } // namespace Vulkan

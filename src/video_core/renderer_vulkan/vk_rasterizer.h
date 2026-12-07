@@ -40,6 +40,7 @@
 #include "mm3d/lens_interpolation.h"
 #include "mm3d/letterbox_interpolation.h"
 #include "mm3d/scene_effects.h"
+#include "mm3d/ray_traced_lighting.h"
 #include "mm3d/heart_interpolation.h"
 #include "mm3d/splash_interpolation.h"
 #include "mm3d/song_effect_interpolation.h"
@@ -153,6 +154,8 @@ private:
     MM3D::CameraMidpoint::History midpoint_history;
     MM3D::WorldMapInterpolation::History world_map_history;
     std::unique_ptr<MM3D::SceneEffects> depth_of_field;
+    std::unique_ptr<MM3D::RayTracedLighting> ray_tracing;
+    MM3D::RayTracing::Capture rt_capture; // world geometry and light of the current pass
     struct DofScene {
         u64 frame{};
         PAddr color{},depth{};
