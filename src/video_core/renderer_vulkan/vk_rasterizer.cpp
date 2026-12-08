@@ -1309,7 +1309,19 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
        framebuffer->Format(SurfaceType::Color)==VideoCore::PixelFormat::RGBA8 &&
        framebuffer->Format(SurfaceType::Depth)==VideoCore::PixelFormat::D24S8) {
         const auto frame=MM3D::guest_frames.load();
-        if(dof_scene.frame!=frame)dof_scene={frame,0,0,{},false,{}};
+        // Log when scene effects stop or start applying, once per change, so a
+        // missing effect can be traced from a player's log.
+        const auto report=[this](int code,std::string_view why) {
+            if(code==scene_effects_report)return;
+            scene_effects_report=code;
+            LOG_INFO(Render_Vulkan,"Scene effects: {}",why);
+        };
+        if(dof_scene.frame!=frame) {
+            if(dof_scene.frame && !dof_scene.applied)
+                report(dof_scene.transform?2:3,dof_scene.transform?
+                    "skipped, no HUD boundary after the world pass":"skipped, no world camera this frame");
+            dof_scene={frame,0,0,{},false,{}};
+        }
         const auto shader=pica.vs_setup.GetProgramCodeHash(),swizzle=pica.vs_setup.GetSwizzleDataHash();
         const bool world=shader==0x89b1ab98da3d9241ULL&&swizzle==0x6f0b398b1fc186a9ULL;
         const bool layout=shader==0x9b343fea686d98e0ULL&&swizzle==0xac22b79e29209c01ULL;
@@ -1326,9 +1338,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         const unsigned textures=unsigned(tex.texture0_enable)|(unsigned(tex.texture1_enable)<<1)|
             (unsigned(tex.texture2_enable)<<2);
         const bool sky=MM3D::CameraMidpoint::OpaqueSkyDome(regs.pipeline.num_vertices,projection,scene_model,textures);
-        // Ray tracing: collect every opaque perspective draw of the world pass. Needs
-        // CPU vertex processing; alpha-tested foliage and blended effects are skipped
-        // so they cannot cast solid quad shadows.
+        if(scene_up.frame!=frame)scene_up.Reset(frame);
+        if(world && !screen && MM3D::CameraMidpoint::WorldProjection(projection))
+            scene_up.Add(scene_model,double(std::max<std::size_t>(vertex_batch.size(),regs.pipeline.num_vertices)),sky);
+        // Ray tracing: collect the world pass's perspective draws from the CPU vertex
+        // path. Opaque ones become scene geometry, additive ones glowing lights and
+        // translucent ones water candidates. Alpha-tested foliage is skipped so it
+        // cannot cast solid quad shadows.
         // A world-camera draw names the pass's depth buffer; other render targets
         // drawn in between (shadow maps, menus) neither reset nor join it.
         const auto depth_address=fb.GetDepthBufferPhysicalAddress();
@@ -1339,9 +1355,20 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         if(MM3D::RayTracing::enabled.load() && !screen && !sky && rt_capture.depth==depth_address) {
             if(world_camera)rt_capture.projection=projection;
             const auto& merger=regs.framebuffer.output_merger;
-            if(!accelerate && write_depth_fb && !merger.alpha_test.enable && !merger.alphablend_enable &&
-               !vertex_batch.empty() && MM3D::RayTracing::Perspective(vertex_batch))
-                rt_capture.AddTriangles(vertex_batch);
+            // Classify by blend factors: the 3DS often leaves blending on for opaque
+            // draws (destination factor Zero). Additive draws glow; others are translucent.
+            using BF=Pica::FramebufferRegs::BlendFactor;
+            const auto destination=merger.alpha_blending.factor_dest_rgb.Value();
+            const bool opaque=!merger.alphablend_enable || destination==BF::Zero;
+            const bool additive=merger.alphablend_enable && destination==BF::One;
+            if(!accelerate && !vertex_batch.empty() && MM3D::RayTracing::Perspective(vertex_batch)) {
+                if(opaque && write_depth_fb && !merger.alpha_test.enable)
+                    rt_capture.AddTriangles(vertex_batch);
+                else if(additive)
+                    rt_capture.AddEmitter(vertex_batch);
+                else if(!opaque && !merger.alpha_test.enable)
+                    rt_capture.AddWater(vertex_batch);
+            }
             if(!regs.lighting.disable) {
                 for(unsigned i=0;i<=regs.lighting.max_light_index;++i) {
                     const auto& light=regs.lighting.light[regs.lighting.light_enable.GetNum(i)];
@@ -1353,7 +1380,10 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 }
             }
         }
-        if(world && write_depth_fb && !sky && MM3D::CameraMidpoint::WorldProjection(projection) && !dof_scene.applied) {
+        // Only full-viewport world draws describe the scene camera; a later inset
+        // draw must not replace it, or the HUD boundary check below would fail.
+        if(world && write_depth_fb && !sky && MM3D::CameraMidpoint::WorldProjection(projection) && !dof_scene.applied &&
+           vp.x==0 && vp.y==0) {
             using CF=Pica::FramebufferRegs::CompareFunc;
             const auto compare=regs.framebuffer.output_merger.depth_test_func.Value();
             dof_scene.transform=MM3D::DepthOfField::Decode(projection,fs_data.depth_scale,fs_data.depth_offset,
@@ -1381,8 +1411,9 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(!depth_of_field)depth_of_field=std::make_unique<MM3D::SceneEffects>(
                     instance,scheduler,renderpass_cache,update_queue);
                 const auto options=MM3D::DepthOfField::Get();
+                const auto up=scene_up.frame==frame?scene_up.Get():std::array<float,4>{0.f,1.f,0.f,0.f};
                 const MM3D::SceneEffects::Input scene_input{color.Image(),depth.Image(),color.FramebufferView(),depth.DepthView(),
-                    depth.Aspect(),size.width,size.height,{0,0,int(rect.right),int(rect.top)},float(framebuffer->Scale()),dof_scene.viewport};
+                    depth.Aspect(),size.width,size.height,{0,0,int(rect.right),int(rect.top)},float(framebuffer->Scale()),dof_scene.viewport,up};
                 const auto it=prompt_layers.find("@camera_midpoint");
                 const bool midpoint_layer=midpoint_world_frame==frame && it!=prompt_layers.end() && it->second->Visible();
                 // Ray-traced lighting runs first so the screen-space effects see its shadows.
@@ -1391,11 +1422,16 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(rt.enabled && instance.IsRayQuerySupported() && rt_capture.frame==frame &&
                    rt_capture.depth==dof_scene.depth && rt_capture.projection) {
                     if(!ray_tracing)ray_tracing=std::make_unique<MM3D::RayTracedLighting>(instance,scheduler,renderpass_cache);
-                    const auto triangles=rt_capture.ViewTriangles();
+                    std::vector<std::uint32_t> triangle_colors;
+                    const auto triangles=rt_capture.ViewTriangles(&triangle_colors);
+                    const auto water=rt.water>0?rt_capture.ViewWater({up[0],up[1],up[2]}):std::vector<float>{};
+                    rt_emitters=rt.emitters>0?rt_capture.ViewEmitters():std::vector<MM3D::RayTracing::Emitter>{};
                     MM3D::RayTracing::last_triangles.store(unsigned(triangles.size()/9));
                     MM3D::RayTracing::last_light.store(rt_capture.light.has_value());
-                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles);
-                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,rt_capture.light,rt);
+                    MM3D::RayTracing::last_water.store(unsigned(water.size()/9));
+                    MM3D::RayTracing::last_emitters.store(unsigned(rt_emitters.size()));
+                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles,triangle_colors,water);
+                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,rt_capture.light,rt_emitters,rt);
                 }
                 depth_of_field->Process(0,scene_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                     MM3D::Reflections::Get());
@@ -1404,14 +1440,19 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     const MM3D::SceneEffects::Input layer_input{attachments[0],attachments[1],layer.View(),layer.DepthSampleView(),
                         vk::ImageAspectFlagBits::eDepth|vk::ImageAspectFlagBits::eStencil,layer.Width(),layer.Height(),
                         {0,0,std::min(int(layer.Width()),int(rect.right)),std::min(int(layer.Height()),int(rect.top))},
-                        float(framebuffer->Scale()),dof_scene.viewport};
+                        float(framebuffer->Scale()),dof_scene.viewport,up};
                     // The 60 FPS midpoint image reuses this frame's structure; its geometry is close enough.
-                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_capture.light,rt);
+                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_capture.light,rt_emitters,rt);
                     depth_of_field->Process(1,layer_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                         MM3D::Reflections::Get());
                 }
                 // This pass is consumed; a later eye starts a fresh capture.
                 rt_capture.Reset(frame,0);
+                report(0,"applied");
+            } else {
+                report(1,fmt::format("skipped, scene {}x{} depth {}x{} HUD viewport {},{} {}x{} world viewport {} {} {} {}",
+                    size.width,size.height,depth_size.width,depth_size.height,vp.x,vp.y,vp.width,vp.height,
+                    dof_scene.viewport[0],dof_scene.viewport[1],dof_scene.viewport[2],dof_scene.viewport[3]));
             }
         }
     } else if((!MM3D::DepthOfField::enabled.load()&&!MM3D::AmbientOcclusion::enabled.load()&&

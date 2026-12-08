@@ -156,6 +156,9 @@ private:
     std::unique_ptr<MM3D::SceneEffects> depth_of_field;
     std::unique_ptr<MM3D::RayTracedLighting> ray_tracing;
     MM3D::RayTracing::Capture rt_capture; // world geometry and light of the current pass
+    MM3D::Reflections::UpEstimate scene_up; // camera-space world up for the current frame
+    std::vector<MM3D::RayTracing::Emitter> rt_emitters; // lights of the latest built scene
+    int scene_effects_report{-1};           // last scene-effect outcome written to the log
     struct DofScene {
         u64 frame{};
         PAddr color{},depth{};

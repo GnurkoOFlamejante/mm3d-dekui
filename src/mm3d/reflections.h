@@ -3,6 +3,9 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <optional>
+#include "mm3d/camera_midpoint.h"
 #include "mm3d/depth_of_field.h"
 
 // Screen-space reflections. Rays are marched against the world depth buffer
@@ -34,6 +37,41 @@ inline void Apply(Options o) {
 inline Options Get() {
     return Sanitize({enabled.load(), strength.load(), distance.load(), floors_only.load()});
 }
+
+// World "up" in camera space, read from the game's own model-view matrices.
+// The world is y-up, so the second column of a draw's model-view rotation is
+// the world's up axis as the camera sees it. The sky dome's matrix is the pure
+// camera rotation; without one, map and actor draws vote by vertex count
+// (actors turn only around the vertical axis, so they agree with the map).
+struct UpEstimate {
+    std::uint64_t frame = 0;
+    std::array<double, 3> sum{};
+    std::optional<std::array<float, 3>> sky;
+    void Reset(std::uint64_t f) {
+        frame = f;
+        sum = {};
+        sky.reset();
+    }
+    void Add(const CameraMidpoint::Matrix& model, double weight, bool is_sky) {
+        const std::array<double, 3> column{model[0][1], model[1][1], model[2][1]};
+        const double length = std::sqrt(column[0] * column[0] + column[1] * column[1] +
+                                         column[2] * column[2]);
+        if (!(length > 1e-9) || !std::isfinite(length)) return;
+        if (is_sky) {
+            sky = std::array<float, 3>{float(column[0] / length), float(column[1] / length),
+                                       float(column[2] / length)};
+            return;
+        }
+        for (unsigned i = 0; i < 3; ++i) sum[i] += column[i] / length * weight;
+    }
+    // x, y, z and w = 1 when known; otherwise camera-space +y with w = 0.
+    std::array<float, 4> Get() const {
+        if (sky) return {(*sky)[0], (*sky)[1], (*sky)[2], 1.f};
+        const double length = std::sqrt(sum[0] * sum[0] + sum[1] * sum[1] + sum[2] * sum[2]);
+        if (!(length > 1e-9)) return {0.f, 1.f, 0.f, 0.f};
+        return {float(sum[0] / length), float(sum[1] / length), float(sum[2] / length), 1.f};
+    }
+};
 
 // CPU mirrors of the shader's camera-space reconstruction, for tests. The top
 // screen is rotated: attachment x follows camera y and attachment y camera x.

@@ -23,6 +23,7 @@ layout(push_constant) uniform Params {
     vec4 ao; // strength, world radius, unused, unused
     vec4 viewport;
     vec4 ssr; // strength, max ray distance, floors only, unused
+    vec4 up;  // camera-space world up; w: known
 } p;
 float distance_at(ivec2 at) {
     float z=texelFetch(depth_image,at,0).r;
@@ -48,7 +49,9 @@ vec3 normal_at(ivec2 at,vec3 center) {
     vec3 dy=abs(down.z)<abs(up.z)?down:up;
     vec3 n=cross(dx,dy);
     if(dot(n,n)<1e-12)return vec3(0.0);
-    n=normalize(n);if(n.z<0.0)n=-n;
+    // Face the camera (at the origin). Testing only n.z flips floors seen
+    // edge-on, whose normals are nearly perpendicular to the view axis.
+    n=normalize(n);if(dot(n,center)>0.0)n=-n;
     return n;
 }
 // Inverse of position_at: attachment pixel and distance of a camera-space point.
@@ -64,8 +67,22 @@ vec4 reflection_at(ivec2 at,float d) {
     vec3 origin=position_at(at);
     vec3 n=normal_at(at,origin);
     if(n==vec3(0.0))return vec4(0.0);
-    // Camera space is y-up; floors and water face up even with the camera pitched.
-    float facing=p.ssr.z>0.5?clamp((n.y-0.55)/0.3,0.0,1.0):1.0;
+    // Floors and water face the world's up axis, wherever the camera points.
+    float up_dot=p.up.w>0.5?dot(n,normalize(p.up.xyz)):n.y;
+    float facing=p.ssr.z>0.5?clamp((up_dot-0.7)/0.2,0.0,1.0):1.0;
+    if(facing<=0.0)return vec4(0.0);
+    // Grass and other rough, textured ground should not shine. Skip green
+    // vegetation and surfaces whose texture changes sharply between pixels.
+    vec3 base=texelFetch(color_image,at,0).rgb;
+    float vegetation=smoothstep(0.03,0.09,base.g-max(base.r,base.b));
+    float luma=max(dot(base,vec3(0.299,0.587,0.114)),0.04);
+    float contrast=0.0;
+    for(int k=0;k<4;++k) {
+        ivec2 o=ivec2(k==0?3:(k==1?-3:0),k==2?3:(k==3?-3:0));
+        contrast+=abs(dot(texelFetch(color_image,bounded(at+o),0).rgb,vec3(0.299,0.587,0.114))-luma);
+    }
+    float roughness=smoothstep(0.08,0.3,contrast*0.25/luma);
+    facing*=(1.0-vegetation)*(1.0-0.85*roughness);
     if(facing<=0.0)return vec4(0.0);
     vec3 view=normalize(origin);
     float c=clamp(-dot(view,n),0.0,1.0);
@@ -161,8 +178,8 @@ void main() {
     imageStore(output_image,at,vec4(blurred*ao,center.a));
 }
 )glsl";
-struct Params {std::array<int,4> rect;std::array<float,4> depth,lens,projection,ao,viewport,ssr;};
-static_assert(sizeof(Params)==112); // within the 128-byte push constant minimum
+struct Params {std::array<int,4> rect;std::array<float,4> depth,lens,projection,ao,viewport,ssr,up;};
+static_assert(sizeof(Params)==128); // the push constant minimum every device supports
 }
 SceneEffects::SceneEffects(const Vulkan::Instance& i,Vulkan::Scheduler& s,
         Vulkan::RenderManager& m,Vulkan::DescriptorUpdateQueue& u):instance(i),scheduler(s),manager(m),updates(u) {}
@@ -247,7 +264,8 @@ bool SceneEffects::Process(unsigned slot,const Input& in,const DepthOfField::Dep
         {ao.enabled?ao.strength:0.f,ao.radius,0.f,0.f},
         in.viewport[2]>0&&in.viewport[3]>0?in.viewport:
             std::array<float,4>{float(in.rect[0]),float(in.rect[1]),float(in.rect[2]),float(in.rect[3])},
-        {reflect?reflections.strength:0.f,reflections.distance,reflections.floors_only?1.f:0.f,0.f}};
+        {reflect?reflections.strength:0.f,reflections.distance,reflections.floors_only?1.f:0.f,0.f},
+        in.up};
     scheduler.Record([in,params,set,fresh,out=t.image,layout=layout,pipeline=pipeline](vk::CommandBuffer cmd) {
         const auto barrier=[](vk::Image image,vk::ImageAspectFlags aspect,vk::AccessFlags src,vk::AccessFlags dst) {
             return vk::ImageMemoryBarrier{.srcAccessMask=src,.dstAccessMask=dst,

@@ -858,27 +858,52 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
         };
         [[maybe_unused]] const auto ray_tracing_control=[&]() {
             auto& o=state.settings.ray_tracing;
-            const bool supported=RayTracing::supported.load();
-            ImGui::BeginDisabled(!supported);
             bool changed=ImGui::Checkbox("Ray tracing (experimental)",&o.enabled);
-            ImGui::EndDisabled();
             // Ray tracing reads scene vertices from the CPU vertex path.
             if(changed && o.enabled)PlayerSettings::set_hardware_shaders.store(0);
             hover_help("Hardware ray-traced shadows from the game's sun or main light, and ray-traced ambient occlusion. "
                 "Unlike screen-space effects, objects off screen can cast shadows. Needs a GPU with ray tracing "
-                "(NVIDIA RTX, AMD RX 6000 or newer) and Hardware shaders turned off. Reduces performance.");
-            if(!supported)help_text("Your GPU or driver does not support Vulkan ray queries.");
-            if(o.enabled && supported) {
-                if(PlayerSettings::hardware_shaders.load()!=0)
+                "(NVIDIA RTX, AMD RX 6000 or newer) and Hardware shaders turned off. Turning it on needs a restart. "
+                "Reduces performance.");
+            if(o.enabled) {
+                // The GPU features are only switched on at startup, when this option was already on.
+                if(!RayTracing::device_requested.load())
+                    help_text("Restart Dekui to start ray tracing.");
+                else if(!RayTracing::supported.load())
+                    help_text("Your GPU or driver does not support Vulkan ray queries.");
+                else if(PlayerSettings::hardware_shaders.load()!=0)
                     help_text("Turn off Hardware shaders: ray tracing needs the scene's vertices on the CPU.");
                 changed|=ImGui::SliderFloat("Ray-traced shadows",&o.shadows,0.f,1.f,"%.2f");
                 changed|=ImGui::SliderFloat("Ray-traced occlusion",&o.occlusion,0.f,1.f,"%.2f");
                 changed|=ImGui::SliderFloat("Occlusion reach",&o.radius,10.f,400.f,"%.0f");
                 hover_help("How far occlusion rays travel. Larger values darken more of the scene.");
+                changed|=ImGui::SliderFloat("Bounce light (GI)",&o.bounce,0.f,1.f,"%.2f");
+                hover_help("Global illumination: light bounces off nearby surfaces and tints what is around them. "
+                    "Only surfaces visible on screen can bounce light.");
+                changed|=ImGui::Checkbox("Path tracing (experimental)",&o.path_tracing);
+                hover_help("Replaces the single bounce with path-traced light that bounces several times, "
+                    "including off surfaces outside the screen, then smooths the noise. Off-screen surfaces "
+                    "use their vertex colour because textures are not available to the ray tracer. "
+                    "Much heavier: lower the internal resolution if the frame rate drops.");
+                if(o.path_tracing) {
+                    changed|=ImGui::SliderInt("Paths per pixel",&o.path_samples,1,4);
+                    hover_help("More paths give less noise and cost more.");
+                    changed|=ImGui::SliderInt("Bounces",&o.path_bounces,1,4);
+                    hover_help("How many times light may bounce. Two is usually enough.");
+                }
+                changed|=ImGui::SliderFloat("Light from fire and fairies",&o.emitters,0.f,2.f,"%.2f");
+                hover_help("Glowing effects such as torches, fire and fairies light up their surroundings, "
+                    "with ray-traced shadows. Up to 8 at a time.");
+                changed|=ImGui::SliderFloat("Water reflections",&o.water,0.f,1.f,"%.2f");
+                hover_help("Translucent water surfaces reflect the scene. Reflections of things off screen "
+                    "fall back to the sky colour.");
                 if(ImGui::Button("Reset ray tracing")){o=RayTracing::Options{};o.enabled=true;changed=true;}
-                const unsigned triangles=RayTracing::last_triangles.load();
-                ImGui::TextDisabled("Scene: %u triangles. Light for shadows: %s", triangles,
-                    RayTracing::last_light.load()?"found":"not found");
+                if(RayTracing::supported.load()) {
+                    ImGui::TextDisabled("Scene: %u triangles, %u water. Light for shadows: %s",
+                        RayTracing::last_triangles.load(),RayTracing::last_water.load(),
+                        RayTracing::last_light.load()?"found":"not found");
+                    ImGui::TextDisabled("Glowing lights: %u",RayTracing::last_emitters.load());
+                }
             }
             if(changed) {
                 RayTracing::Apply(o);

@@ -23,6 +23,7 @@ public:
         std::array<int,4> rect; // x, y, width, height in attachment pixels
         float scale;
         std::array<float,4> viewport{}; // world viewport, which can extend beyond the sampled rect
+        std::array<float,4> up{0.f,1.f,0.f,0.f}; // camera-space world up; w: known
     };
     bool Process(unsigned slot,const Input&,const DepthOfField::Depth&,DepthOfField::Options,
                  AmbientOcclusion::Options = {},Reflections::Options = {});
