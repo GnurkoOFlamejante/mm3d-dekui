@@ -7,6 +7,29 @@
   - Uses the game's real left and right eyes. Adjustable depth and eye swap apply live.
   - HUD panels, minimap and the settings window are drawn in both eyes. The game runs at 30 FPS while 3D is on.
   - See `docs/mm3d/stereo-3d.md`.
+- **Reflections (experimental)**
+  - Enable under **Graphics → Reflections**. Screen-space reflections on floors and water, with strength and distance controls.
+  - Only what is already on screen can be reflected, so reflections fade near the screen edges.
+- **Ray tracing (experimental)**
+  - Enable under **Graphics → Ray tracing**. Needs a GPU with Vulkan ray queries (NVIDIA RTX, AMD RX 6000 or newer).
+  - Hardware ray-traced shadows from the scene's main directional light, and ray-traced ambient occlusion.
+  - Scene geometry comes from CPU vertex processing, so Hardware shaders must be off. Foliage and transparent effects cast no shadows.
+  - Bounce light (global illumination), light and shadows from fire, fairies and other glowing effects, and water reflections.
+  - **Path tracing** option for bounce light: several bounces per path, light from surfaces just off screen, and a denoiser. Off-screen surfaces use their vertex colour, since their textures are unknown.
+- Reflections skip grass and rough, textured ground, and use the world's real up direction to find floors.
+
+### Fixed
+
+- Scene effects (depth of field, occlusion, reflections, ray tracing) no longer switch off when a smaller inset draw follows the world. The log now records why scene effects are skipped.
+- Ray tracing includes opaque geometry drawn with blending enabled, which was missing from shadows and occlusion.
+- Floors seen at a grazing angle no longer get flipped normals, which caused stripes in occlusion, bounce light and reflections.
+- Ray-traced water reflections no longer appear on blob shadows and other translucent layers lying on the ground, or on translucent layers overhead.
+- Ray-traced shadows fade out in enclosed scenes (forest canopy, interiors) where the scene's light reaches almost nothing, instead of darkening everything. Distant, fogged scenery is no longer darkened.
+- Large glowing effects such as fog and light shafts no longer count as light sources. Light from glowing effects wraps more softly around low-poly models.
+
+### Fixed
+
+- Windows builds now ship `SDL3.dll`, which MSYS2's SDL2 compatibility layer loads at startup.
 
 ## 1.1.0
 

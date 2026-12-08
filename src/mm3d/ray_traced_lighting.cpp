@@ -33,13 +33,15 @@ layout(binding=6,rgba16f) uniform image2D indirect_b;
 // Opaque scene triangles, in the order of the bottom-level structure.
 layout(binding=7,std430) readonly buffer TriangleColors {uint triangle_color[];};
 layout(binding=8,std430) readonly buffer TriangleVertices {float triangle_vertex[];};
+// Light-facing pixels and how many of them the shadow rays found blocked.
+layout(binding=9,std430) buffer ShadowStats {uint stats_facing;uint stats_blocked;};
 layout(push_constant) uniform Params {
     ivec4 rect;
     vec4 depth;      // A, B, W-buffer, clear
     vec4 projection; // rotated PICA perspective: p01, p10, p02, p12
     vec4 viewport;
     vec4 light;      // camera-space direction toward the light; w: present
-    vec4 params;     // shadow strength, occlusion strength, occlusion radius, unused
+    vec4 params;     // shadow strength, occlusion strength, occlusion radius, open-scene factor
     vec4 pass;       // path tracing on, denoise step, denoise reads b, unused
 } p;
 const uint OPAQUE=1u;
@@ -119,7 +121,9 @@ vec3 emitter_light(vec3 position,vec3 n,vec3 origin) {
         float radius=x.emitter_position[i].w;
         if(dist>=radius || dist<1.0)continue;
         vec3 l=to/dist;
-        float ndl=dot(n,l);
+        // Wrapped: normals come from depth and are flat per face, so a plain
+        // cosine would light low-poly models face by face.
+        float ndl=clamp(dot(n,l)*0.6+0.4,0.0,1.0);
         if(ndl<=0.0)continue;
         float falloff=1.0-(dist*dist)/(radius*radius);
         falloff*=falloff;
@@ -218,7 +222,9 @@ void main() {
             result/=float(samples);
         }
     }
-    imageStore(indirect_a,at,vec4(result,1.0));
+    // An invalid value would spread through the denoiser and show as black blotches.
+    if(any(isnan(result))||any(isinf(result)))result=vec3(0.0);
+    imageStore(indirect_a,at,vec4(min(result,vec3(16.0)),1.0));
 }
 #elif PASS==2
 // ---- Denoise: one a-trous step, kept from blurring across depth edges ----
@@ -248,7 +254,7 @@ void main() {
                     // Same plane and facing the same way. A plain depth test would stop
                     // the blur along floors seen at a grazing angle and leave streaks.
                     w*=exp(-abs(dot(point-center,n0))/(d0*0.01+1.0));
-                    w*=pow(max(dot(n0,normal_at(q,point)),0.0),8.0);
+                    w*=pow(max(dot(n0,normal_at(q,point)),0.0),3.0);
                 } else {
                     w*=exp(-abs(dq-d0)/(d0*0.02+1.0));
                 }
@@ -263,10 +269,8 @@ void main() {
 }
 #else
 // ---- Composite: shadows, occlusion, bounce light, glow and water ----
-void main() {
-    ivec2 local=ivec2(gl_GlobalInvocationID.xy);
-    if(any(greaterThanEqual(local,p.rect.zw)))return;
-    ivec2 at=local+p.rect.xy;
+shared uint group_facing,group_blocked;
+void composite(ivec2 at) {
     vec4 color=texelFetch(color_image,at,0);
     vec3 rgb=color.rgb;
     float d=distance_at(at);
@@ -282,8 +286,16 @@ void main() {
                 float facing=dot(n,p.light.xyz);
                 // Only surfaces the light reaches can be shadowed; the game
                 // already shades the ones turned away.
-                if(facing>0.0 && blocked(origin,p.light.xyz,20000.0))
-                    shade*=1.0-p.params.x*smoothstep(0.0,0.3,facing);
+                if(facing>0.0) {
+                    bool dark=blocked(origin,p.light.xyz,20000.0);
+                    // Counted so the CPU can tell an enclosed scene (forest canopy,
+                    // a room) whose light is not a real sun.
+                    atomicAdd(group_facing,1u);
+                    if(dark) {
+                        atomicAdd(group_blocked,1u);
+                        shade*=1.0-p.params.x*p.params.w*smoothstep(0.0,0.3,facing);
+                    }
+                }
             }
             float bounce_strength=x.effects.x;
             bool path=p.pass.x>0.5;
@@ -316,7 +328,12 @@ void main() {
                 shade*=1.0-p.params.y*hits/6.0;
                 added+=bounce_strength*gathered/6.0*1.5;
             }
-            if(path)added+=bounce_strength*imageLoad(indirect_a,at).rgb;
+            // Far away the frame is mostly fog, which must not be darkened.
+            shade=mix(shade,1.0,smoothstep(3000.0,8000.0,d));
+            if(path) {
+                vec3 indirect=imageLoad(indirect_a,at).rgb;
+                if(!any(isnan(indirect)) && !any(isinf(indirect)))added+=bounce_strength*indirect;
+            }
             // Fire, fairies and other glowing effects light what they can see.
             added+=emitter_light(position,n,origin);
             rgb=rgb*shade+albedo(color.rgb)*added;
@@ -325,11 +342,17 @@ void main() {
     // Water: find the water surface along this pixel's view ray, then reflect.
     if(x.counts.y>0 && x.effects.y>0.0) {
         vec3 view=normalize(direction_at(at));
-        float scene_t=d<1e7?d/max(-view.z,1e-3)*1.01+5.0:1e6;
-        float tw=closest(vec3(0.0),view,scene_t,WATER);
+        // Water lets the depth buffer show what lies beneath it. Translucent layers
+        // lying on the ground (blob shadows, decals) do not, so the water surface
+        // must be clearly in front of what the screen shows.
+        float scene_t=d<1e7?d/max(-view.z,1e-3):1e6;
+        float limit=d<1e7?scene_t-max(3.0,scene_t*0.006):1e6;
+        float tw=limit>1.0?closest(vec3(0.0),view,limit,WATER):-1.0;
+        vec3 wn=x.up.w>0.5?normalize(x.up.xyz):vec3(0.0,1.0,0.0);
+        // Only water below eye level; translucent layers overhead are not water.
+        if(tw>=0.0 && dot(view*tw,wn)>-1.0)tw=-1.0;
         if(tw>=0.0) {
             vec3 surface=view*tw;
-            vec3 wn=x.up.w>0.5?normalize(x.up.xyz):vec3(0.0,1.0,0.0);
             if(dot(wn,view)>0.0)wn=-wn;
             vec3 r=reflect(view,wn);
             float c=clamp(-dot(view,wn),0.0,1.0);
@@ -353,7 +376,21 @@ void main() {
             rgb=mix(rgb,reflected,weight);
         }
     }
+    // Keep the game's own colour rather than writing black for an invalid result.
+    if(any(isnan(rgb))||any(isinf(rgb)))rgb=color.rgb;
     imageStore(output_image,at,vec4(rgb,color.a));
+}
+void main() {
+    // No early return: every invocation must reach both barriers.
+    if(gl_LocalInvocationIndex==0u) {group_facing=0u;group_blocked=0u;}
+    barrier();
+    ivec2 local=ivec2(gl_GlobalInvocationID.xy);
+    if(all(lessThan(local,p.rect.zw)))composite(local+p.rect.xy);
+    barrier();
+    if(gl_LocalInvocationIndex==0u && group_facing>0u) {
+        atomicAdd(stats_facing,group_facing);
+        atomicAdd(stats_blocked,group_blocked);
+    }
 }
 #endif
 )glsl";
@@ -465,7 +502,7 @@ bool RayTracedLighting::Initialize() {
             1, props.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>()
                    .minAccelerationStructureScratchOffsetAlignment);
 
-        const std::array<vk::DescriptorSetLayoutBinding, 9> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 10> bindings{{
             {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
             {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
             {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
@@ -474,7 +511,8 @@ bool RayTracedLighting::Initialize() {
             {5, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
             {6, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
             {7, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
-            {8, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}}};
+            {8, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {9, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}}};
         set_layout = d.createDescriptorSetLayout(
             {.bindingCount = u32(bindings.size()), .pBindings = bindings.data()});
         constexpr u32 sets = FrameCount * 2;
@@ -483,7 +521,7 @@ bool RayTracedLighting::Initialize() {
             {vk::DescriptorType::eStorageImage, sets * 3},
             {vk::DescriptorType::eAccelerationStructureKHR, sets},
             {vk::DescriptorType::eUniformBuffer, sets},
-            {vk::DescriptorType::eStorageBuffer, sets * 2}}};
+            {vk::DescriptorType::eStorageBuffer, sets * 3}}};
         pool = d.createDescriptorPool(
             {.maxSets = sets, .poolSizeCount = u32(sizes.size()), .pPoolSizes = sizes.data()});
         const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(Params)};
@@ -581,6 +619,15 @@ void RayTracedLighting::Destroy(Buffer& b) {
     b = {};
 }
 
+float RayTracedLighting::OpenSceneFactor(unsigned slot) const {
+    // Share of light-facing pixels the light reaches. Under a forest canopy or
+    // indoors nearly every shadow ray is blocked: the game's light there is not a
+    // sun, and shadowing everything would black the scene out.
+    const float lit = slot < open_scene.size() ? open_scene[slot] : 1.f;
+    const float t = std::clamp((lit - 0.08f) / (0.3f - 0.08f), 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
+}
+
 void RayTracedLighting::Destroy(Image& i) {
     const auto d = instance.GetDevice();
     d.destroyImageView(i.view);
@@ -646,6 +693,7 @@ void RayTracedLighting::Destroy(Frame& f) {
     Destroy(f.scratch);
     Destroy(f.tlas_storage);
     for (auto& e : f.extras) Destroy(e);
+    for (auto& st : f.stats) Destroy(st);
     f.built = false;
 }
 
@@ -699,6 +747,11 @@ void RayTracedLighting::Reserve(Frame& f, std::size_t opaque, std::size_t water)
     for (auto& e : f.extras)
         if (!e.buffer)
             e = CreateBuffer(sizeof(Extra), vk::BufferUsageFlagBits::eUniformBuffer, true, false);
+    for (auto& st : f.stats) {
+        if (st.buffer) continue;
+        st = CreateBuffer(2 * sizeof(u32), vk::BufferUsageFlagBits::eStorageBuffer, true, false);
+        std::memset(st.mapped, 0, 2 * sizeof(u32));
+    }
 }
 
 RayTracedLighting::Frame* RayTracedLighting::Acquire() {
@@ -732,6 +785,15 @@ bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std
     try {
         Frame* f = Acquire();
         Reserve(*f, count, water_count);
+        // The frame is idle, so the shadow counts from its last use are complete.
+        for (unsigned slot = 0; slot < f->stats.size(); ++slot) {
+            auto* counts = static_cast<u32*>(f->stats[slot].mapped);
+            if (counts[0] > 2000) {
+                const float lit = 1.f - float(counts[1]) / float(counts[0]);
+                open_scene[slot] += (lit - open_scene[slot]) * 0.15f;
+            }
+            counts[0] = counts[1] = 0;
+        }
         std::memcpy(f->opaque.vertices.mapped, opaque.data(), count * 9 * sizeof(float));
         // Missing colours read as mid grey.
         auto* color_out = static_cast<std::uint32_t*>(f->opaque.colors.mapped);
@@ -895,6 +957,7 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
     const vk::DescriptorBufferInfo extra_info{current->extras[slot].buffer, 0, sizeof(Extra)};
     const vk::DescriptorBufferInfo colors_info{current->opaque.colors.buffer, 0, VK_WHOLE_SIZE};
     const vk::DescriptorBufferInfo vertices_info{current->opaque.vertices.buffer, 0, VK_WHOLE_SIZE};
+    const vk::DescriptorBufferInfo stats_info{current->stats[slot].buffer, 0, 2 * sizeof(u32)};
     const vk::WriteDescriptorSetAccelerationStructureKHR structure_info{
         .accelerationStructureCount = 1, .pAccelerationStructures = &current->tlas};
     const std::array writes{
@@ -924,7 +987,10 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
                                .pBufferInfo = &colors_info},
         vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 8, .descriptorCount = 1,
                                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                               .pBufferInfo = &vertices_info}};
+                               .pBufferInfo = &vertices_info},
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 9, .descriptorCount = 1,
+                               .descriptorType = vk::DescriptorType::eStorageBuffer,
+                               .pBufferInfo = &stats_info}};
     d.updateDescriptorSets(writes, {});
 
     const std::array<float, 3> direction = light.value_or(std::array<float, 3>{0.f, 1.f, 0.f});
@@ -937,7 +1003,7 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
             : std::array<float, 4>{float(in.rect[0]), float(in.rect[1]), float(in.rect[2]),
                                    float(in.rect[3])},
         {direction[0], direction[1], direction[2], shadows ? 1.f : 0.f},
-        {shadows ? options.shadows : 0.f, options.occlusion, options.radius, 0.f},
+        {shadows ? options.shadows : 0.f, options.occlusion, options.radius, OpenSceneFactor(slot)},
         {0.f, 0.f, 0.f, 0.f}};
     const bool path = options.path_tracing && options.bounce > 0;
     scheduler.Record([in, params, set, fresh, path, out = t.output.image,
@@ -1022,6 +1088,11 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
         cmd.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer |
                                 vk::PipelineStageFlagBits::eComputeShader,
                             vk::PipelineStageFlagBits::eAllCommands, {}, {}, {}, after);
+        // The CPU reads the shadow counts once this frame is done.
+        const vk::MemoryBarrier to_host{.srcAccessMask = vk::AccessFlagBits::eShaderWrite,
+                                        .dstAccessMask = vk::AccessFlagBits::eHostRead};
+        cmd.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader,
+                            vk::PipelineStageFlagBits::eHost, {}, to_host, {}, {});
     });
     return true;
 }

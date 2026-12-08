@@ -94,6 +94,9 @@ inline std::atomic<bool> device_requested{false}; // ray tracing was on when the
 inline constexpr std::size_t MaxVertices = 3 * 400'000;
 inline constexpr std::size_t MaxWaterVertices = 3 * 50'000;
 inline constexpr unsigned MaxEmitters = 8;
+// Largest distance, in normalized screen units, from an effect's centre to one of
+// its vertices for it to count as a light.
+inline constexpr float MaxEmitterExtent = 0.35f;
 inline constexpr std::size_t MaxRawEmitters = 512;
 
 // A glowing effect (fire, fairy, lamp glow) used as a point light.
@@ -228,6 +231,17 @@ struct Capture {
         const float n = float(vertices.size());
         for (auto& c : e.clip) c /= n;
         if (!(alpha > 1e-4f)) return;
+        // Glows that cover a large part of the screen are fog, mist or light
+        // shafts, not light sources.
+        if (e.clip[3] > 1e-4f) {
+            const float cx = e.clip[0] / e.clip[3], cy = e.clip[1] / e.clip[3];
+            for (const auto& v : vertices) {
+                const float w = float(v.position[3]);
+                if (!(w > 1e-4f)) continue;
+                const float dx = float(v.position[0]) / w - cx, dy = float(v.position[1]) / w - cy;
+                if (dx * dx + dy * dy > MaxEmitterExtent * MaxEmitterExtent) return;
+            }
+        }
         for (auto& c : e.color) c /= alpha;
         e.weight = alpha;
         emitters.push_back(e);

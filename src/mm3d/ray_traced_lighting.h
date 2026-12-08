@@ -51,6 +51,7 @@ private:
         vk::DeviceSize tlas_scratch{};
         std::array<Buffer, 2> extras{};
         std::array<vk::DescriptorSet, 2> sets{};
+        std::array<Buffer, 2> stats{}; // per slot: light-facing pixels, blocked ones
         bool built{}, has_water{};
     };
     struct Image {
@@ -88,6 +89,8 @@ private:
     vk::DescriptorPool pool{};
     vk::PipelineLayout layout{};
     vk::Pipeline pipeline{}, trace_pipeline{}, denoise_pipeline{};
+    std::array<float, 2> open_scene{1.f, 1.f}; // smoothed share of light-facing pixels that are lit
+    float OpenSceneFactor(unsigned slot) const;
     vk::Sampler color_sampler{}, depth_sampler{};
     vk::DeviceSize scratch_alignment{256};
     std::vector<std::unique_ptr<Frame>> frames;
