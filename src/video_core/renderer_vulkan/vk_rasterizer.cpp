@@ -47,6 +47,7 @@
 #include "mm3d/widescreen_probe.h"
 #include "mm3d/stereo.h"
 #include "mm3d/ground_shadows.h"
+#include "mm3d/fog.h"
 #endif
 
 namespace Vulkan {
@@ -1506,6 +1507,9 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     camera[r][c]=pica.vs_setup.uniforms.f[70+r][c].ToFloat32();
                 if(MM3D::CameraMidpoint::Rigid(camera))rt_capture.camera=camera;
             }
+            if(regs.texturing.fog_mode==Pica::TexturingRegs::FogMode::Fog && !MM3D::Fog::disabled.load())
+                rt_capture.fog_color=std::array<float,3>{regs.texturing.fog_color.r/255.f,
+                    regs.texturing.fog_color.g/255.f,regs.texturing.fog_color.b/255.f};
             const auto& merger=regs.framebuffer.output_merger;
             // Classify by blend factors: the 3DS often leaves blending on for opaque
             // draws (destination factor Zero). Additive draws glow; others are translucent.
@@ -1515,7 +1519,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             const bool additive=merger.alphablend_enable && destination==BF::One;
             if(!accelerate && !vertex_batch.empty() && MM3D::RayTracing::Perspective(vertex_batch)) {
                 if(opaque && write_depth_fb && !merger.alpha_test.enable)
-                    rt_capture.AddTriangles(vertex_batch);
+                    rt_capture.AddTriangles(vertex_batch,!regs.lighting.disable);
                 else if(additive)
                     rt_capture.AddEmitter(vertex_batch,GlowColor(regs,memory,vertex_batch));
                 else if(!opaque && !merger.alpha_test.enable) {
@@ -1603,8 +1607,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(rt.enabled && instance.IsRayQuerySupported() && rt_capture.frame==frame &&
                    rt_capture.depth==dof_scene.depth && rt_capture.projection) {
                     if(!ray_tracing)ray_tracing=std::make_unique<MM3D::RayTracedLighting>(instance,scheduler,renderpass_cache);
-                    std::vector<std::uint32_t> triangle_colors;
-                    const auto triangles=rt_capture.ViewTriangles(&triangle_colors);
+                    std::vector<std::uint32_t> triangle_colors,triangle_normals;
+                    const auto triangles=rt_capture.ViewTriangles(&triangle_colors,&triangle_normals);
                     const auto water=rt.water>0?rt_capture.ViewWater({up[0],up[1],up[2]}):std::vector<float>{};
                     rt_emitters=rt_glow_tracker.Update(frame,rt_capture.ViewEmitters(),rt_capture.camera,rt);
                     {
@@ -1620,12 +1624,16 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     MM3D::RayTracing::last_light.store(light.has_value());
                     MM3D::RayTracing::last_water.store(unsigned(water.size()/9));
                     MM3D::RayTracing::last_emitters.store(unsigned(rt_emitters.size()));
-                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles,triangle_colors,water);
-                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,light,rt_emitters,rt);
+                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles,triangle_colors,triangle_normals,water);
+                    rt_scene={rt_capture.camera,frame,rt_capture.fog_color,MM3D::Reflections::Get()};
+                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,light,rt_emitters,rt,rt_scene);
                     rt_light_scene=light;
                 }
+                // Traced floor reflections replace the screen-space ones.
+                auto reflections=MM3D::Reflections::Get();
+                if(rt_built && rt.reflections)reflections.enabled=false;
                 depth_of_field->Process(0,scene_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
-                    MM3D::Reflections::Get());
+                    reflections);
                 if(midpoint_layer) {
                     auto& layer=*it->second;const auto attachments=layer.Attachments();
                     const MM3D::SceneEffects::Input layer_input{attachments[0],attachments[1],layer.View(),layer.DepthSampleView(),
@@ -1633,9 +1641,9 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                         {0,0,std::min(int(layer.Width()),int(rect.right)),std::min(int(layer.Height()),int(rect.top))},
                         float(framebuffer->Scale()),dof_scene.viewport,up};
                     // The 60 FPS midpoint image reuses this frame's structure; its geometry is close enough.
-                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_light_scene,rt_emitters,rt);
+                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_light_scene,rt_emitters,rt,rt_scene);
                     depth_of_field->Process(1,layer_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
-                        MM3D::Reflections::Get());
+                        reflections);
                 }
                 // This pass is consumed; a later eye starts a fresh capture.
                 rt_capture.Reset(frame,0);

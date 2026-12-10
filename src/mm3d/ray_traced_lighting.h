@@ -19,14 +19,23 @@ class RayTracedLighting {
 public:
     RayTracedLighting(const Vulkan::Instance&, Vulkan::Scheduler&, Vulkan::RenderManager&);
     ~RayTracedLighting();
-    // Camera-space x, y, z per vertex, triangle lists, and one RGBA8 colour per
-    // opaque triangle. False when nothing was built.
+    // Camera-space x, y, z per vertex, triangle lists; one RGBA8 colour and three
+    // packed vertex normals (RayTracing::PackNormal) per opaque triangle. False
+    // when nothing was built.
     bool Build(std::span<const float> opaque, std::span<const std::uint32_t> colors,
-               std::span<const float> water);
+               std::span<const std::uint32_t> normals, std::span<const float> water);
+    // What Shade needs to know about the frame beyond the image.
+    struct Scene {
+        std::optional<RayTracing::Matrix> camera; // camera-to-world, for blending frames
+        std::uint64_t frame = 0;                  // varies the noise from frame to frame
+        std::optional<std::array<float, 3>> fog;  // the game's fog colour, for light shafts
+        Reflections::Options reflections;         // traced floor reflections follow these
+    };
     // Uses the structures from the latest Build in this frame.
     bool Shade(unsigned slot, const SceneEffects::Input&, const DepthOfField::Depth&,
                std::optional<std::array<float, 3>> light,
-               std::span<const RayTracing::Emitter> emitters, RayTracing::Options);
+               std::span<const RayTracing::Emitter> emitters, RayTracing::Options,
+               const Scene& scene = {});
     bool Failed() const { return failed; }
 
 private:
@@ -38,7 +47,7 @@ private:
         void* mapped{};
     };
     struct Level {
-        Buffer vertices, colors, storage;
+        Buffer vertices, colors, normals, storage;
         vk::AccelerationStructureKHR blas{};
         std::size_t capacity{}; // triangles
         vk::DeviceSize scratch{};
@@ -63,8 +72,23 @@ private:
         Image output, indirect_a, indirect_b; // composite result; path-traced light ping-pong
         unsigned w{}, h{};
     };
+    // Each eye (and the 60 FPS midpoint image) keeps its own history of the
+    // previous frame, so blending frames never mixes images from different views.
+    struct History {
+        unsigned slot{};
+        VkImage color{};
+        int x{}, y{};
+        unsigned w{}, h{};
+        std::array<Image, 2> light{}, fog{}, indirect{};
+        unsigned current{};  // which of each pair this frame writes
+        bool valid{};        // the other one holds a usable previous frame
+        bool fresh{true};    // images not yet in the general layout
+        std::optional<RayTracing::Matrix> camera;
+        std::array<float, 4> projection{}, viewport{};
+        std::uint64_t used{};
+    };
     struct Retired {
-        Target target;
+        std::vector<Image> images;
         std::uint64_t tick;
     };
 
@@ -74,6 +98,9 @@ private:
     void Destroy(Buffer&);
     void Destroy(Image&);
     void Destroy(Target&);
+    void Retire(Target&);
+    void Retire(History&);
+    History& HistoryFor(unsigned slot, const SceneEffects::Input&);
     Image CreateImage(unsigned width, unsigned height, vk::Format, vk::ImageUsageFlags);
     void Destroy(Level&);
     void Destroy(Frame&);
@@ -97,5 +124,7 @@ private:
     Frame* current{};
     std::array<Target, 2> targets{};
     std::vector<Retired> retired;
+    std::vector<History> histories;
+    std::uint64_t shade_calls{};
 };
 } // namespace MM3D

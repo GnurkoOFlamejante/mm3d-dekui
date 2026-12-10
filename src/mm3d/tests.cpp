@@ -571,7 +571,7 @@ int main(int argc, char** argv) {
         Require(!settings.fast_time,"fast time defaults off");
         Require(!settings.depth_of_field.enabled&&!settings.ambient_occlusion.enabled&&!settings.reflections.enabled&&
                 !settings.ray_tracing.enabled&&settings.ray_tracing.hide_game_shadows&&
-                !settings.ray_tracing.fairy_shadows,
+                !settings.ray_tracing.fairy_shadows&&settings.ray_tracing.temporal&&settings.ray_tracing.reflections,
                 "scene effects default off");
         {
             namespace R=MM3D::Reflections;
@@ -616,7 +616,7 @@ int main(int argc, char** argv) {
         settings.depth_of_field={true,800.f,1600.f,2.f};
         settings.ambient_occlusion={true,.75f,60.f};
         settings.reflections={true,.7f,2500.f,false};
-        settings.ray_tracing={true,.3f,.8f,120.f,.25f,.9f,1.5f,true,3,4,false,.25f,1.75f,true};
+        settings.ray_tracing={true,.3f,.8f,120.f,.25f,.9f,1.5f,true,3,4,false,.25f,1.75f,true,false,.75f,.6f,false};
         Require(settings.player_hud.banner_y==0,"location banner uses editor position by default");
         Require(settings.player_hud.magic_width==1.04f,"fresh magic width uses arranged layout");
         settings.player_hud.magic_width=1.75f;
@@ -689,6 +689,8 @@ int main(int argc, char** argv) {
                 loaded.ray_tracing.radius==120.f&&loaded.ray_tracing.bounce==.25f&&loaded.ray_tracing.water==.9f&&
                 loaded.ray_tracing.fire==1.5f&&loaded.ray_tracing.path_tracing&&
                 loaded.ray_tracing.fairies==.25f&&loaded.ray_tracing.glows==1.75f&&loaded.ray_tracing.fairy_shadows&&
+                !loaded.ray_tracing.temporal&&loaded.ray_tracing.softness==.75f&&loaded.ray_tracing.shafts==.6f&&
+                !loaded.ray_tracing.reflections&&
                 loaded.ray_tracing.path_samples==3&&loaded.ray_tracing.path_bounces==4&&
                 !loaded.ray_tracing.hide_game_shadows,"ray tracing controls persist");
         const auto photo=loaded.inventory_menu.gear.poses[MM3D::GearMenu::Photo];

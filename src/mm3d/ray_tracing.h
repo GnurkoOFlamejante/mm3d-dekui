@@ -33,11 +33,17 @@ struct Options {
     float fairies = 1.f;    // light cast by fairies and other glows that move around, 0..2
     float glows = 1.f;      // light cast by other glowing effects (sparkles, magic, lamps of other colours), 0..2
     bool fairy_shadows = false; // whether moving lights cast shadows (they swing around as the light moves)
+    bool temporal = true;   // blend each frame with the previous ones (less noise)
+    float softness = .35f;  // shadow edge softness, 0 (sharp) ..1
+    float shafts = .4f;     // light shafts through fog, 0..1
+    bool reflections = true; // trace floor reflections instead of screen-space ones
 };
 inline std::atomic<bool> enabled{false};
 inline std::atomic<float> shadows{.6f}, occlusion{.4f}, radius{80.f}, bounce{.5f}, water{.7f},
     fire{1.f}, fairies{1.f}, glows{1.f};
 inline std::atomic<bool> fairy_shadows{false};
+inline std::atomic<bool> temporal{true}, traced_reflections{true};
+inline std::atomic<float> softness{.35f}, shafts{.4f};
 inline std::atomic<bool> path_tracing{false};
 inline std::atomic<int> path_samples{1}, path_bounces{2};
 inline std::atomic<bool> hide_game_shadows{true};
@@ -60,6 +66,8 @@ inline Options Sanitize(Options o) {
     o.fire = DepthOfField::Bounded(o.fire, 0.f, 2.f, 1.f);
     o.fairies = DepthOfField::Bounded(o.fairies, 0.f, 2.f, 1.f);
     o.glows = DepthOfField::Bounded(o.glows, 0.f, 2.f, 1.f);
+    o.softness = DepthOfField::Bounded(o.softness, 0.f, 1.f, .35f);
+    o.shafts = DepthOfField::Bounded(o.shafts, 0.f, 1.f, .4f);
     o.path_samples = std::clamp(o.path_samples, 1, 4);
     o.path_bounces = std::clamp(o.path_bounces, 1, 4);
     return o;
@@ -75,6 +83,10 @@ inline void Apply(Options o) {
     fairies = o.fairies;
     glows = o.glows;
     fairy_shadows = o.fairy_shadows;
+    temporal = o.temporal;
+    softness = o.softness;
+    shafts = o.shafts;
+    traced_reflections = o.reflections;
     path_tracing = o.path_tracing;
     path_samples = o.path_samples;
     path_bounces = o.path_bounces;
@@ -85,7 +97,8 @@ inline Options Get() {
     return Sanitize({enabled.load(), shadows.load(), occlusion.load(), radius.load(),
                      bounce.load(), water.load(), fire.load(), path_tracing.load(),
                      path_samples.load(), path_bounces.load(), hide_game_shadows.load(),
-                     fairies.load(), glows.load(), fairy_shadows.load()});
+                     fairies.load(), glows.load(), fairy_shadows.load(), temporal.load(),
+                     softness.load(), shafts.load(), traced_reflections.load()});
 }
 
 // Whether presentation.json asks for ray tracing. The Vulkan device is created
@@ -128,6 +141,50 @@ struct Emitter {
     float strength = 1;              // the kind's slider, times fade in and out
     bool shadows = true;             // traces shadow rays toward it
 };
+
+// Surface normals travel octahedral-packed, one uint per vertex (two 16-bit snorm).
+// Unlit draws carry no normal: the game sends none for them.
+inline constexpr std::uint32_t NoNormal = 0x80008000u; // never produced by PackNormal
+inline std::uint32_t PackNormal(std::array<float, 3> n) {
+    const float sum = std::abs(n[0]) + std::abs(n[1]) + std::abs(n[2]);
+    if (!(sum > 1e-6f) || !std::isfinite(sum)) return NoNormal;
+    float x = n[0] / sum, y = n[1] / sum;
+    if (n[2] < 0) {
+        const float ox = (1 - std::abs(y)) * (x >= 0 ? 1.f : -1.f);
+        const float oy = (1 - std::abs(x)) * (y >= 0 ? 1.f : -1.f);
+        x = ox, y = oy;
+    }
+    const auto snorm = [](float v) {
+        return std::uint32_t(std::int32_t(std::lround(std::clamp(v, -1.f, 1.f) * 32767.f)) & 0xFFFF);
+    };
+    return snorm(x) | (snorm(y) << 16);
+}
+// Mirror of the shader's decoder, for tests.
+inline std::array<float, 3> UnpackNormal(std::uint32_t v) {
+    const auto f = [](std::uint32_t h) {
+        return std::max(float(std::int16_t(std::uint16_t(h))) / 32767.f, -1.f);
+    };
+    float x = f(v & 0xFFFF), y = f(v >> 16);
+    const float z = 1 - std::abs(x) - std::abs(y);
+    if (z < 0) {
+        const float ox = (1 - std::abs(y)) * (x >= 0 ? 1.f : -1.f);
+        const float oy = (1 - std::abs(x)) * (y >= 0 ? 1.f : -1.f);
+        x = ox, y = oy;
+    }
+    const float l = std::sqrt(x * x + y * y + z * z);
+    return {x / l, y / l, z / l};
+}
+// The PICA lights with a quaternion per vertex that turns +z onto the normal.
+inline std::array<float, 3> NormalFromQuaternion(std::array<float, 4> q) {
+    const float l = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+    if (!(l > 1e-6f) || !std::isfinite(l)) return {0, 0, 0};
+    for (auto& c : q) c /= l;
+    // v + 2 * cross(q.xyz, cross(q.xyz, v) + q.w * v), v = (0, 0, 1)
+    const std::array<float, 3> inner{q[1] + 0.f, -q[0], q[3]};
+    const std::array<float, 3> c{q[1] * inner[2] - q[2] * inner[1], q[2] * inner[0] - q[0] * inner[2],
+                                 q[0] * inner[1] - q[1] * inner[0]};
+    return {2 * c[0], 2 * c[1], 1 + 2 * c[2]};
+}
 
 // Fire and lamps glow orange to red and strongly coloured. Tatl and most other
 // glows are white, pale or other hues.
@@ -199,6 +256,8 @@ struct Capture {
     std::uint32_t depth = 0;            // depth buffer address of the pass
     std::vector<float> clip;            // x, y, z, w per vertex; triangle list
     std::vector<std::uint32_t> colors;  // per triangle: average vertex colour, RGBA8
+    std::vector<std::uint32_t> normals; // per vertex: packed camera-space normal, or NoNormal
+    std::optional<std::array<float, 3>> fog_color; // the game's fog colour this pass
     std::vector<float> water_clip;      // translucent surfaces that may be water
     std::vector<RawEmitter> emitters;   // additive (glowing) effects
     std::optional<Matrix> projection;   // raw world projection (clip = P * view)
@@ -215,6 +274,8 @@ struct Capture {
         depth = d;
         clip.clear();
         colors.clear();
+        normals.clear();
+        fog_color.reset();
         water_clip.clear();
         emitters.clear();
         projection.reset();
@@ -234,9 +295,18 @@ struct Capture {
     }
     // The vertex colour is the only surface colour the 3DS gives for geometry off
     // screen (textures are not available to the ray tracer); path tracing uses it.
+    // `lit`: the draw uses the 3DS lighting, so its vertices carry normals.
     template <typename Vertices>
-    void AddTriangles(const Vertices& vertices) {
+    void AddTriangles(const Vertices& vertices, bool lit = false) {
         const std::size_t taken = Append(clip, vertices, MaxVertices);
+        for (std::size_t i = 0; i < taken; ++i) {
+            if (!lit) {
+                normals.push_back(NoNormal);
+                continue;
+            }
+            const auto& q = vertices[i].normquat;
+            normals.push_back(PackNormal(NormalFromQuaternion({q[0], q[1], q[2], q[3]})));
+        }
         for (std::size_t t = 0; t < taken; t += 3) {
             std::uint32_t packed = 0xFF000000u;
             for (unsigned c = 0; c < 3; ++c) {
@@ -354,12 +424,21 @@ struct Capture {
     }
     // Camera-space triangles; `triangle_colors`, when given, gets one colour per
     // returned triangle.
-    std::vector<float> ViewTriangles(std::vector<std::uint32_t>* triangle_colors = nullptr) const {
+    // `triangle_normals`, when given, gets three packed normals per returned triangle.
+    std::vector<float> ViewTriangles(std::vector<std::uint32_t>* triangle_colors = nullptr,
+                                     std::vector<std::uint32_t>* triangle_normals = nullptr) const {
         if (!projection) return {};
         const auto inverse = Inverse(*projection);
         if (!inverse) return {};
         std::vector<std::size_t> kept;
-        auto out = Unproject(clip, *inverse, triangle_colors ? &kept : nullptr);
+        auto out = Unproject(clip, *inverse, triangle_colors || triangle_normals ? &kept : nullptr);
+        if (triangle_normals) {
+            triangle_normals->clear();
+            triangle_normals->reserve(kept.size() * 3);
+            for (const auto t : kept)
+                for (unsigned k = 0; k < 3; ++k)
+                    triangle_normals->push_back(t * 3 + k < normals.size() ? normals[t * 3 + k] : NoNormal);
+        }
         if (triangle_colors) {
             triangle_colors->clear();
             triangle_colors->reserve(kept.size());

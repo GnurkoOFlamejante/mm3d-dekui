@@ -394,7 +394,11 @@ bool Settings::Load(const QString& path) {
         object.value("ray_tracing_hide_game_shadows").toBool(true),
         float(object.value("ray_tracing_fairies").toDouble(object.value("ray_tracing_emitters").toDouble(1))),
         float(object.value("ray_tracing_glows").toDouble(object.value("ray_tracing_emitters").toDouble(1))),
-        object.value("ray_tracing_fairy_shadows").toBool(false)});
+        object.value("ray_tracing_fairy_shadows").toBool(false),
+        object.value("ray_tracing_temporal").toBool(true),
+        float(object.value("ray_tracing_softness").toDouble(.35)),
+        float(object.value("ray_tracing_shafts").toDouble(.4)),
+        object.value("ray_tracing_reflections").toBool(true)});
     reflections = Reflections::Sanitize({
         object.value("reflections").toBool(false),
         float(object.value("reflections_strength").toDouble(.5)),
@@ -500,6 +504,8 @@ bool Settings::Save(const QString& path) const {
         {"ray_tracing_emitters", ray_tracing.fire}, {"ray_tracing_path", ray_tracing.path_tracing},
         {"ray_tracing_fairies", ray_tracing.fairies}, {"ray_tracing_glows", ray_tracing.glows},
         {"ray_tracing_fairy_shadows", ray_tracing.fairy_shadows},
+        {"ray_tracing_temporal", ray_tracing.temporal}, {"ray_tracing_softness", ray_tracing.softness},
+        {"ray_tracing_shafts", ray_tracing.shafts}, {"ray_tracing_reflections", ray_tracing.reflections},
         {"ray_tracing_path_samples", ray_tracing.path_samples},
         {"ray_tracing_path_bounces", ray_tracing.path_bounces},
         {"ray_tracing_hide_game_shadows", ray_tracing.hide_game_shadows},

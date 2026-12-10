@@ -873,7 +873,14 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     help_text("Your GPU or driver does not support Vulkan ray queries.");
                 else if(PlayerSettings::hardware_shaders.load()!=0)
                     help_text("Turn off Hardware shaders: ray tracing needs the scene's vertices on the CPU.");
+                changed|=ImGui::Checkbox("Blend frames",&o.temporal);
+                hover_help("Blends each frame with the previous ones, using the game's camera, so "
+                    "shadows, occlusion, path tracing and light shafts are much less noisy. "
+                    "Fast-moving characters can trail slightly.");
                 changed|=ImGui::SliderFloat("Ray-traced shadows",&o.shadows,0.f,1.f,"%.2f");
+                changed|=ImGui::SliderFloat("Shadow softness",&o.softness,0.f,1.f,"%.2f");
+                hover_help("Soft shadow edges that widen with distance from what casts them. "
+                    "Smoothest with Blend frames on.");
                 changed|=ImGui::Checkbox("Hide the game's own shadows",&o.hide_game_shadows);
                 hover_help("Leaves out the dark patches the game draws under characters, so only the "
                     "ray-traced shadows show. Only while ray-traced shadows are above 0.");
@@ -894,6 +901,13 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     changed|=ImGui::SliderInt("Bounces",&o.path_bounces,1,4);
                     hover_help("How many times light may bounce. Two is usually enough.");
                 }
+                changed|=ImGui::SliderFloat("Light shafts",&o.shafts,0.f,1.f,"%.2f");
+                hover_help("Beams of light through fog where the light is partly blocked, "
+                    "such as through trees and windows.");
+                changed|=ImGui::Checkbox("Trace floor reflections",&o.reflections);
+                hover_help("Shiny floors reflect with ray tracing, including what is off screen. "
+                    "Uses the strength and reach of the Reflections settings, and replaces "
+                    "screen-space reflections while on.");
                 changed|=ImGui::SliderFloat("Light from fire",&o.fire,0.f,2.f,"%.2f");
                 hover_help("Torches, flames and orange lamps light up their surroundings, with ray-traced shadows.");
                 changed|=ImGui::SliderFloat("Light from fairies",&o.fairies,0.f,2.f,"%.2f");
