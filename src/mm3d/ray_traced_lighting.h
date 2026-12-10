@@ -31,11 +31,12 @@ public:
         std::optional<std::array<float, 3>> fog;  // the game's fog colour, for light shafts
         Reflections::Options reflections;         // traced floor reflections follow these
     };
-    // Uses the structures from the latest Build in this frame.
+    // Uses the structures from the latest Build in this frame. (No default for
+    // `scene`: GCC cannot use Scene's member defaults inside this class.)
     bool Shade(unsigned slot, const SceneEffects::Input&, const DepthOfField::Depth&,
                std::optional<std::array<float, 3>> light,
                std::span<const RayTracing::Emitter> emitters, RayTracing::Options,
-               const Scene& scene = {});
+               const Scene& scene);
     bool Failed() const { return failed; }
 
 private:
