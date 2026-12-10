@@ -29,12 +29,14 @@ struct Options {
     bool path_tracing = false; // multi-bounce path-traced indirect light instead of one bounce
     int path_samples = 1;      // paths per pixel, 1..4
     int path_bounces = 2;      // bounces per path, 1..4
+    bool hide_game_shadows = true; // leave out the game's own drop shadows while ray-traced shadows are on
 };
 inline std::atomic<bool> enabled{false};
 inline std::atomic<float> shadows{.6f}, occlusion{.4f}, radius{80.f}, bounce{.5f}, water{.7f},
     emitters{1.f};
 inline std::atomic<bool> path_tracing{false};
 inline std::atomic<int> path_samples{1}, path_bounces{2};
+inline std::atomic<bool> hide_game_shadows{true};
 
 // Status for the settings menu, written by the renderer.
 inline std::atomic<bool> supported{false};       // device has acceleration structures + ray queries
@@ -42,6 +44,7 @@ inline std::atomic<unsigned> last_triangles{0};  // triangles in the latest scen
 inline std::atomic<bool> last_light{false};      // a directional light was found for shadows
 inline std::atomic<unsigned> last_emitters{0};   // glowing effects lighting the scene
 inline std::atomic<unsigned> last_water{0};      // water triangles in the latest scene
+inline std::atomic<unsigned> last_hidden_shadows{0}; // game drop shadows left out of the latest frame
 
 inline Options Sanitize(Options o) {
     o.shadows = DepthOfField::Bounded(o.shadows, 0.f, 1.f, .6f);
@@ -65,12 +68,13 @@ inline void Apply(Options o) {
     path_tracing = o.path_tracing;
     path_samples = o.path_samples;
     path_bounces = o.path_bounces;
+    hide_game_shadows = o.hide_game_shadows;
     enabled = o.enabled;
 }
 inline Options Get() {
     return Sanitize({enabled.load(), shadows.load(), occlusion.load(), radius.load(),
                      bounce.load(), water.load(), emitters.load(), path_tracing.load(),
-                     path_samples.load(), path_bounces.load()});
+                     path_samples.load(), path_bounces.load(), hide_game_shadows.load()});
 }
 
 // Whether presentation.json asks for ray tracing. The Vulkan device is created
@@ -169,8 +173,13 @@ struct Capture {
     std::vector<float> water_clip;      // translucent surfaces that may be water
     std::vector<RawEmitter> emitters;   // additive (glowing) effects
     std::optional<Matrix> projection;   // raw world projection (clip = P * view)
-    std::optional<std::array<float, 3>> light; // camera-space direction toward the light
-    float light_power = -1.f;
+    // Directional lights seen this pass, camera space, toward the light.
+    struct LightVote {
+        std::array<float, 3> direction{};
+        double weight = 0; // vertices drawn with this light
+        float power = 0;   // brightest diffuse luminance seen for it
+    };
+    std::vector<LightVote> lights;
 
     void Reset(std::uint64_t f, std::uint32_t d) {
         frame = f;
@@ -180,8 +189,7 @@ struct Capture {
         water_clip.clear();
         emitters.clear();
         projection.reset();
-        light.reset();
-        light_power = -1.f;
+        lights.clear();
     }
     // Appends whole triangles; returns how many vertices were taken.
     template <typename Vertices>
@@ -247,13 +255,45 @@ struct Capture {
         emitters.push_back(e);
     }
     // Keeps the strongest directional light of the pass.
-    void AddLight(std::array<float, 3> direction, float power) {
+    // Each lit draw votes for its directional lights, weighted by its vertices.
+    // The game turns nearby torches and lamps into per-character directional
+    // lights, so the brightest light changes from draw to draw and frame to frame;
+    // the scene's own light is the one shared by the most geometry.
+    void AddLight(std::array<float, 3> direction, float power, double weight = 1) {
         const float length = std::sqrt(direction[0] * direction[0] + direction[1] * direction[1] +
                                        direction[2] * direction[2]);
-        if (!(length > 1e-6f) || !std::isfinite(length) || power <= light_power) return;
-        light = std::array<float, 3>{direction[0] / length, direction[1] / length,
+        if (!(length > 1e-6f) || !std::isfinite(length) || !(power > 0.f) || !(weight > 0))
+            return;
+        const std::array<float, 3> d{direction[0] / length, direction[1] / length,
                                      direction[2] / length};
-        light_power = power;
+        for (auto& v : lights) {
+            if (v.direction[0] * d[0] + v.direction[1] * d[1] + v.direction[2] * d[2] > .998f) {
+                v.weight += weight;
+                v.power = std::max(v.power, power);
+                return;
+            }
+        }
+        if (lights.size() < 64) lights.push_back({d, weight, power});
+    }
+    // The light to shadow with. Sticks with the previous frame's light while it is
+    // still present and nearly as strong, so shadows cannot flick between lights.
+    std::optional<std::array<float, 3>> ChooseLight(
+        const std::optional<std::array<float, 3>>& previous) const {
+        const auto score = [](const LightVote& v) { return v.weight * double(v.power); };
+        const LightVote* best = nullptr;
+        for (const auto& v : lights)
+            if (!best || score(v) > score(*best)) best = &v;
+        if (!best) return {};
+        if (previous) {
+            const LightVote* kept = nullptr;
+            for (const auto& v : lights) {
+                const auto& p = *previous;
+                const float d = v.direction[0] * p[0] + v.direction[1] * p[1] + v.direction[2] * p[2];
+                if (d > .966f && (!kept || score(v) > score(*kept))) kept = &v;
+            }
+            if (kept && score(*kept) >= .6 * score(*best)) return kept->direction;
+        }
+        return best->direction;
     }
     // Camera-space x, y, z per vertex. Geometry behind the camera is kept: it can
     // still shadow what is visible. Triangles that cannot be unprojected are

@@ -388,7 +388,8 @@ bool Settings::Load(const QString& path) {
         float(object.value("ray_tracing_emitters").toDouble(1)),
         object.value("ray_tracing_path").toBool(false),
         object.value("ray_tracing_path_samples").toInt(1),
-        object.value("ray_tracing_path_bounces").toInt(2)});
+        object.value("ray_tracing_path_bounces").toInt(2),
+        object.value("ray_tracing_hide_game_shadows").toBool(true)});
     reflections = Reflections::Sanitize({
         object.value("reflections").toBool(false),
         float(object.value("reflections_strength").toDouble(.5)),
@@ -494,6 +495,7 @@ bool Settings::Save(const QString& path) const {
         {"ray_tracing_emitters", ray_tracing.emitters}, {"ray_tracing_path", ray_tracing.path_tracing},
         {"ray_tracing_path_samples", ray_tracing.path_samples},
         {"ray_tracing_path_bounces", ray_tracing.path_bounces},
+        {"ray_tracing_hide_game_shadows", ray_tracing.hide_game_shadows},
         {"depth_of_field", depth_of_field.enabled}, {"depth_of_field_focus", depth_of_field.focus},
         {"depth_of_field_transition", depth_of_field.transition}, {"depth_of_field_strength", depth_of_field.strength}, {"interpolation_60fps", interpolation_60fps}, {"red_potion_hearts", red_potion_hearts}, {"blue_potion_hearts", blue_potion_hearts}, {"bottled_fairy_hearts", bottled_fairy_hearts}, {"widescreen", widescreen}, {"camera_zoom_out", camera_zoom_out}, {"game_camera_fov", game_camera_fov}, {"cutscene_camera_fov", cutscene_camera_fov}, {"restoration_hud_scale", restoration_hud_scale}, {"minigame_hud_x",minigame_hud.x},{"minigame_hud_y",minigame_hud.y},{"minigame_hud_scale",minigame_hud.scale},{"magic_shadow_enabled",magic_border.shadow_enabled},{"magic_shadow_size",magic_border.shadow_size},{"magic_shadow_opacity",magic_border.shadow_opacity},{"magic_border_enabled",magic_border.enabled},{"magic_border_thickness",magic_border.thickness},{"magic_border_r",magic_border.color[0]},{"magic_border_g",magic_border.color[1]},{"magic_border_b",magic_border.color[2]}, {"magic_bar_y", magic_bar_y}, {"magic_bar_height", magic_bar_height}, {"dpad_y", dpad_y},
         {"minimap", minimap}, {"minimap_scale", minimap_scale}, {"minimap_opacity", minimap_opacity},

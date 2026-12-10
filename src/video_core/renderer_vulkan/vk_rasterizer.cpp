@@ -46,6 +46,7 @@
 #include "mm3d/widescreen.h"
 #include "mm3d/widescreen_probe.h"
 #include "mm3d/stereo.h"
+#include "mm3d/ground_shadows.h"
 #endif
 
 namespace Vulkan {
@@ -83,6 +84,119 @@ struct DrawParams {
     const u64 max_size = instance.MaxTexelBufferElements() * 8;
     return std::min(max_size, TEXTURE_BUFFER_SIZE);
 }
+
+#ifdef ENABLE_MM3D_PRESENTATION
+// One texel of a 2D texture unit, read from guest memory; empty when unknown.
+std::optional<MM3D::GroundShadows::Color> SampleTexture(const Pica::RegsInternal& regs,
+                                                        Memory::MemorySystem& memory,
+                                                        unsigned unit, float u, float v) {
+    const auto textures = regs.texturing.GetTextures();
+    if (unit >= textures.size()) return {};
+    const auto& t = textures[unit];
+    if (!t.enabled || t.config.type != Pica::TexturingRegs::TextureConfig::Texture2D) return {};
+    const s32 width = s32(t.config.width), height = s32(t.config.height);
+    if (width < 8 || height < 8 || !std::isfinite(u) || !std::isfinite(v)) return {};
+    const auto wrap = [](u32 mode, s32 x, s32 size) {
+        using T = Pica::TexturingRegs::TextureConfig;
+        if (mode == T::Repeat || mode == T::Repeat2 || mode == T::Repeat3)
+            return ((x % size) + size) % size;
+        if (mode == T::MirroredRepeat) {
+            const s32 period = ((x % (2 * size)) + 2 * size) % (2 * size);
+            return period < size ? period : 2 * size - 1 - period;
+        }
+        return std::clamp(x, 0, size - 1);
+    };
+    const s32 s = wrap(u32(t.config.wrap_s.Value()), s32(std::floor(u * float(width))), width);
+    const s32 y = height - 1 -
+                  wrap(u32(t.config.wrap_t.Value()), s32(std::floor(v * float(height))), height);
+    auto info = Pica::Texture::TextureInfo::FromPicaRegister(t.config, t.format);
+    const u64 size = u64(info.stride) * u64(height) / 8;
+    auto ref = memory.GetPhysicalRef(t.config.GetPhysicalAddress());
+    if (!ref || size == 0 || ref.GetSize() < size) return {};
+    const auto texel = Pica::Texture::LookupTexture(ref.GetPtr(), u32(s), u32(y), info);
+    return MM3D::GroundShadows::Color{texel.x / 255.f, texel.y / 255.f, texel.z / 255.f,
+                                      texel.w / 255.f};
+}
+
+// Whether the current draw is one of the game's own drop shadows: alpha blended
+// without depth writes, a small flat patch lying level, and dark wherever it
+// shows. `colour` receives the brightest evaluated sample, for the log.
+template <typename Vertices>
+bool GameDropShadow(const Pica::RegsInternal& regs, Memory::MemorySystem& memory,
+                    const Vertices& vertices, const MM3D::RayTracing::Matrix& projection,
+                    std::array<float, 3> up, bool depth_write, bool& flat_patch,
+                    MM3D::GroundShadows::Color& colour) {
+    using BF = Pica::FramebufferRegs::BlendFactor;
+    const auto& merger = regs.framebuffer.output_merger;
+    flat_patch = false;
+    if (depth_write || !merger.alphablend_enable ||
+        merger.alpha_blending.blend_equation_rgb.Value() != Pica::FramebufferRegs::BlendEquation::Add ||
+        merger.alpha_blending.factor_source_rgb.Value() != BF::SourceAlpha ||
+        merger.alpha_blending.factor_dest_rgb.Value() != BF::OneMinusSourceAlpha)
+        return false;
+    if (vertices.size() < 3 || vertices.size() > MM3D::GroundShadows::MaxVertices) return false;
+    const auto inverse = MM3D::RayTracing::Inverse(projection);
+    if (!inverse) return false;
+    std::vector<std::array<float, 3>> view;
+    view.reserve(vertices.size());
+    for (const auto& v : vertices) {
+        const float clip[4]{v.position[0], v.position[1], v.position[2], v.position[3]};
+        const auto p = MM3D::RayTracing::ToView(*inverse, clip);
+        if (!p) return false;
+        view.push_back(*p);
+    }
+    if (!MM3D::GroundShadows::FlatLevelPatch(view, up)) return false;
+    flat_patch = true;
+
+    std::array<MM3D::GroundShadows::Stage, 6> stages{};
+    const auto tev = regs.texturing.GetTevStages();
+    for (std::size_t i = 0; i < stages.size(); ++i)
+        stages[i] = {tev[i].sources_raw, tev[i].modifiers_raw, tev[i].ops_raw,
+                     tev[i].const_color, tev[i].scales_raw};
+    MM3D::GroundShadows::Inputs in;
+    in.primary = {0, 0, 0, 0};
+    std::array<std::array<float, 2>, 3> uv_centre{};
+    for (const auto& v : vertices) {
+        for (unsigned k = 0; k < 4; ++k)
+            in.primary[k] += std::clamp(float(v.color[k]), 0.f, 1.f) / float(vertices.size());
+        const std::array<std::array<float, 2>, 3> uv{{{v.tex_coord0[0], v.tex_coord0[1]},
+                                                      {v.tex_coord1[0], v.tex_coord1[1]},
+                                                      {v.tex_coord2[0], v.tex_coord2[1]}}};
+        for (unsigned t = 0; t < 3; ++t)
+            for (unsigned k = 0; k < 2; ++k) uv_centre[t][k] += uv[t][k] / float(vertices.size());
+    }
+    const auto& buffer = regs.texturing.tev_combiner_buffer_color;
+    in.buffer = {buffer.r / 255.f, buffer.g / 255.f, buffer.b / 255.f, buffer.a / 255.f};
+    in.buffer_update_rgb = regs.texturing.tev_combiner_buffer_input.update_mask_rgb;
+    in.buffer_update_alpha = regs.texturing.tev_combiner_buffer_input.update_mask_a;
+    const bool unit2_coord1 = regs.texturing.main_config.texture2_use_coord1 != 0;
+
+    // The patch's middle and points halfway to each corner.
+    std::vector<MM3D::GroundShadows::Color> samples;
+    const std::size_t corners = std::min<std::size_t>(vertices.size(), 6);
+    for (std::size_t c = 0; c <= corners; ++c) {
+        auto sample_in = in;
+        for (unsigned unit = 0; unit < 3; ++unit) {
+            const unsigned set = unit == 2 && unit2_coord1 ? 1 : unit;
+            auto uv = uv_centre[set];
+            if (c > 0) {
+                const auto& v = vertices[c - 1];
+                const std::array<float, 2> corner = set == 0 ? std::array<float, 2>{v.tex_coord0[0], v.tex_coord0[1]}
+                                                  : set == 1 ? std::array<float, 2>{v.tex_coord1[0], v.tex_coord1[1]}
+                                                             : std::array<float, 2>{v.tex_coord2[0], v.tex_coord2[1]};
+                uv = {(uv[0] + corner[0]) * .5f, (uv[1] + corner[1]) * .5f};
+            }
+            if (const auto texel = SampleTexture(regs, memory, unit, uv[0], uv[1]))
+                sample_in.textures[unit] = *texel;
+        }
+        samples.push_back(MM3D::GroundShadows::Evaluate(stages, sample_in));
+    }
+    colour = samples.front();
+    for (const auto& sample : samples)
+        if (MM3D::GroundShadows::Luma(sample) > MM3D::GroundShadows::Luma(colour)) colour = sample;
+    return MM3D::GroundShadows::Darkens(samples);
+}
+#endif
 
 } // Anonymous namespace
 
@@ -1301,6 +1415,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     if (cpu_interpolation) native_cpu_draw = upload_cpu_draw(vertex_batch);
 
 #ifdef ENABLE_MM3D_PRESENTATION
+    bool hide_drop_shadow=false; // one of the game's drop shadows, replaced by ray tracing
     // Apply exactly once at the world-to-screen-space boundary, before the
     // native HUD draw and before its midpoint replay. Never blur menu geometry.
     if(dof_depth && !use_pause && !inventory_owner &&
@@ -1349,6 +1464,11 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         // drawn in between (shadow maps, menus) neither reset nor join it.
         const auto depth_address=fb.GetDepthBufferPhysicalAddress();
         const bool world_camera=world && MM3D::CameraMidpoint::WorldProjection(projection);
+        if(rt_hidden_frame!=frame) {
+            rt_hidden_frame=frame;
+            MM3D::RayTracing::last_hidden_shadows.store(rt_hidden_shadows);
+            rt_hidden_shadows=0;
+        }
         if(MM3D::RayTracing::enabled.load() && rt_capture.frame!=frame)rt_capture.Reset(frame,0);
         if(MM3D::RayTracing::enabled.load() && world_camera && !screen && !sky &&
            rt_capture.depth!=depth_address)rt_capture.Reset(frame,depth_address);
@@ -1366,8 +1486,36 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     rt_capture.AddTriangles(vertex_batch);
                 else if(additive)
                     rt_capture.AddEmitter(vertex_batch);
-                else if(!opaque && !merger.alpha_test.enable)
-                    rt_capture.AddWater(vertex_batch);
+                else if(!opaque && !merger.alpha_test.enable) {
+                    // With ray-traced shadows on, the game's own drop shadows would
+                    // double them: leave those draws out.
+                    bool flat_patch=false;
+                    MM3D::GroundShadows::Color colour{};
+                    const auto up=scene_up.frame==frame?scene_up.Get():std::array<float,4>{0.f,1.f,0.f,0.f};
+                    const bool hide_shadows=MM3D::RayTracing::hide_game_shadows.load() &&
+                        MM3D::RayTracing::shadows.load()>0.f && rt_light_previous.has_value() &&
+                        instance.IsRayQuerySupported() && !(ray_tracing && ray_tracing->Failed());
+                    if(hide_shadows && rt_capture.projection &&
+                       GameDropShadow(regs,memory,vertex_batch,*rt_capture.projection,{up[0],up[1],up[2]},
+                                      write_depth_fb,flat_patch,colour)) {
+                        hide_drop_shadow=true;
+                        ++rt_hidden_shadows;
+                        if(!rt_logged_hidden) {
+                            rt_logged_hidden=true;
+                            LOG_INFO(Render_Vulkan,"Ray tracing: leaving out the game's drop shadows (first one: {} vertices)",
+                                     vertex_batch.size());
+                        }
+                    } else {
+                        // A flat translucent patch that was kept: logged a few times so a
+                        // missed shadow can be traced from a player's log.
+                        if(hide_shadows && flat_patch && rt_logged_kept<4) {
+                            ++rt_logged_kept;
+                            LOG_INFO(Render_Vulkan,"Ray tracing: kept a flat translucent patch ({} vertices, colour {:.2f} {:.2f} {:.2f} alpha {:.2f})",
+                                     vertex_batch.size(),colour[0],colour[1],colour[2],colour[3]);
+                        }
+                        rt_capture.AddWater(vertex_batch);
+                    }
+                }
             }
             if(!regs.lighting.disable) {
                 for(unsigned i=0;i<=regs.lighting.max_light_index;++i) {
@@ -1376,7 +1524,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     const auto diffuse=light.diffuse.ToVec3f();
                     rt_capture.AddLight({Pica::f16::FromRaw(light.x).ToFloat32(),
                         Pica::f16::FromRaw(light.y).ToFloat32(),Pica::f16::FromRaw(light.z).ToFloat32()},
-                        diffuse.x*.3f+diffuse.y*.59f+diffuse.z*.11f);
+                        diffuse.x*.3f+diffuse.y*.59f+diffuse.z*.11f,
+                        double(std::max<std::size_t>(vertex_batch.size(),regs.pipeline.num_vertices)));
                 }
             }
         }
@@ -1427,11 +1576,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     const auto water=rt.water>0?rt_capture.ViewWater({up[0],up[1],up[2]}):std::vector<float>{};
                     rt_emitters=rt.emitters>0?rt_capture.ViewEmitters():std::vector<MM3D::RayTracing::Emitter>{};
                     MM3D::RayTracing::last_triangles.store(unsigned(triangles.size()/9));
-                    MM3D::RayTracing::last_light.store(rt_capture.light.has_value());
+                    const auto light=rt_capture.ChooseLight(rt_light_previous);
+                    rt_light_previous=light;
+                    MM3D::RayTracing::last_light.store(light.has_value());
                     MM3D::RayTracing::last_water.store(unsigned(water.size()/9));
                     MM3D::RayTracing::last_emitters.store(unsigned(rt_emitters.size()));
                     rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles,triangle_colors,water);
-                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,rt_capture.light,rt_emitters,rt);
+                    if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,light,rt_emitters,rt);
+                    rt_light_scene=light;
                 }
                 depth_of_field->Process(0,scene_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                     MM3D::Reflections::Get());
@@ -1442,7 +1594,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                         {0,0,std::min(int(layer.Width()),int(rect.right)),std::min(int(layer.Height()),int(rect.top))},
                         float(framebuffer->Scale()),dof_scene.viewport,up};
                     // The 60 FPS midpoint image reuses this frame's structure; its geometry is close enough.
-                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_capture.light,rt_emitters,rt);
+                    if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_light_scene,rt_emitters,rt);
                     depth_of_field->Process(1,layer_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                         MM3D::Reflections::Get());
                 }
@@ -1460,6 +1612,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         dof_scene={};
         rt_capture.Reset(0,0);
     }
+    if(hide_drop_shadow)return true;
 #endif
 
     // Begin rendering

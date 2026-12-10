@@ -158,6 +158,12 @@ private:
     MM3D::RayTracing::Capture rt_capture; // world geometry and light of the current pass
     MM3D::Reflections::UpEstimate scene_up; // camera-space world up for the current frame
     std::vector<MM3D::RayTracing::Emitter> rt_emitters; // lights of the latest built scene
+    // Light used for shadows: kept between frames so shadows cannot flick.
+    std::optional<std::array<float, 3>> rt_light_previous, rt_light_scene;
+    // The game's drop shadows left out while ray-traced shadows are on.
+    unsigned rt_hidden_shadows = 0, rt_logged_kept = 0;
+    std::uint64_t rt_hidden_frame = 0;
+    bool rt_logged_hidden = false;
     int scene_effects_report{-1};           // last scene-effect outcome written to the log
     struct DofScene {
         u64 frame{};

@@ -9,11 +9,15 @@
 #include <fmt/ranges.h>
 
 #include "common/assert.h"
+#include "common/file_util.h"
 #include "common/settings.h"
 #include "core/frontend/emu_window.h"
 #include "video_core/custom_textures/custom_format.h"
 #include "video_core/renderer_vulkan/vk_instance.h"
 #include "video_core/renderer_vulkan/vk_platform.h"
+#if defined(ENABLE_MM3D_PRESENTATION) && !defined(ANDROID)
+#include "mm3d/ray_tracing.h"
+#endif
 
 #include <vk_mem_alloc.h>
 
@@ -487,11 +491,19 @@ bool Instance::CreateDevice() {
         VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME, VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
         VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME, VK_KHR_SPIRV_1_4_EXTENSION_NAME,
         VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME};
-#ifdef HAVE_LIBRETRO
-    const bool ray_query_available = false; // the frontend owns the device's extensions
+#if defined(HAVE_LIBRETRO) || !defined(ENABLE_MM3D_PRESENTATION) || defined(ANDROID)
+    const bool ray_query_available = false;
 #else
+    // Only when the player turned ray tracing on; see MM3D::RayTracing::RequestedIn.
+    std::string presentation;
+    FileUtil::ReadFileToString(true,
+                               FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir) +
+                                   "mm3d-local/presentation.json",
+                               presentation);
+    const bool ray_tracing_requested = MM3D::RayTracing::RequestedIn(presentation);
+    MM3D::RayTracing::device_requested.store(ray_tracing_requested);
     const bool ray_query_available =
-        !is_moltenvk &&
+        ray_tracing_requested && !is_moltenvk &&
         std::all_of(ray_query_extensions.begin(), ray_query_extensions.end(), [&](const char* name) {
             return std::find(available_extensions.begin(), available_extensions.end(),
                              std::string_view{name}) != available_extensions.end();
@@ -505,7 +517,7 @@ bool Instance::CreateDevice() {
             add_extension(name);
         }
     } else {
-        LOG_INFO(Render_Vulkan, "Ray queries unavailable; ray-traced lighting disabled");
+        LOG_INFO(Render_Vulkan, "Ray tracing extensions not enabled (off in settings or unsupported)");
     }
 
     const auto family_properties = physical_device.getQueueFamilyProperties();

@@ -874,6 +874,9 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 else if(PlayerSettings::hardware_shaders.load()!=0)
                     help_text("Turn off Hardware shaders: ray tracing needs the scene's vertices on the CPU.");
                 changed|=ImGui::SliderFloat("Ray-traced shadows",&o.shadows,0.f,1.f,"%.2f");
+                changed|=ImGui::Checkbox("Hide the game's own shadows",&o.hide_game_shadows);
+                hover_help("Leaves out the dark patches the game draws under characters, so only the "
+                    "ray-traced shadows show. Only while ray-traced shadows are above 0.");
                 changed|=ImGui::SliderFloat("Ray-traced occlusion",&o.occlusion,0.f,1.f,"%.2f");
                 changed|=ImGui::SliderFloat("Occlusion reach",&o.radius,10.f,400.f,"%.0f");
                 hover_help("How far occlusion rays travel. Larger values darken more of the scene.");
@@ -902,7 +905,8 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     ImGui::TextDisabled("Scene: %u triangles, %u water. Light for shadows: %s",
                         RayTracing::last_triangles.load(),RayTracing::last_water.load(),
                         RayTracing::last_light.load()?"found":"not found");
-                    ImGui::TextDisabled("Glowing lights: %u",RayTracing::last_emitters.load());
+                    ImGui::TextDisabled("Glowing lights: %u. Game shadows hidden: %u",RayTracing::last_emitters.load(),
+                        RayTracing::last_hidden_shadows.load());
                 }
             }
             if(changed) {
