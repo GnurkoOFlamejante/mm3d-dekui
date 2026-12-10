@@ -25,15 +25,19 @@ struct Options {
     float radius = 80.f;    // occlusion ray length in world units
     float bounce = .5f;     // one-bounce global illumination, 0..1
     float water = .7f;      // water reflections, 0..1
-    float emitters = 1.f;   // light cast by fire, fairies and other glowing effects, 0..2
+    float fire = 1.f;       // light cast by fire, torches and lamps, 0..2
     bool path_tracing = false; // multi-bounce path-traced indirect light instead of one bounce
     int path_samples = 1;      // paths per pixel, 1..4
     int path_bounces = 2;      // bounces per path, 1..4
     bool hide_game_shadows = true; // leave out the game's own drop shadows while ray-traced shadows are on
+    float fairies = 1.f;    // light cast by fairies and other glows that move around, 0..2
+    float glows = 1.f;      // light cast by other glowing effects (sparkles, magic, lamps of other colours), 0..2
+    bool fairy_shadows = false; // whether moving lights cast shadows (they swing around as the light moves)
 };
 inline std::atomic<bool> enabled{false};
 inline std::atomic<float> shadows{.6f}, occlusion{.4f}, radius{80.f}, bounce{.5f}, water{.7f},
-    emitters{1.f};
+    fire{1.f}, fairies{1.f}, glows{1.f};
+inline std::atomic<bool> fairy_shadows{false};
 inline std::atomic<bool> path_tracing{false};
 inline std::atomic<int> path_samples{1}, path_bounces{2};
 inline std::atomic<bool> hide_game_shadows{true};
@@ -43,6 +47,7 @@ inline std::atomic<bool> supported{false};       // device has acceleration stru
 inline std::atomic<unsigned> last_triangles{0};  // triangles in the latest scene
 inline std::atomic<bool> last_light{false};      // a directional light was found for shadows
 inline std::atomic<unsigned> last_emitters{0};   // glowing effects lighting the scene
+inline std::atomic<unsigned> last_fire{0}, last_fairies{0}, last_glows{0}; // the same, by kind
 inline std::atomic<unsigned> last_water{0};      // water triangles in the latest scene
 inline std::atomic<unsigned> last_hidden_shadows{0}; // game drop shadows left out of the latest frame
 
@@ -52,7 +57,9 @@ inline Options Sanitize(Options o) {
     o.radius = DepthOfField::Bounded(o.radius, 10.f, 400.f, 80.f);
     o.bounce = DepthOfField::Bounded(o.bounce, 0.f, 1.f, .5f);
     o.water = DepthOfField::Bounded(o.water, 0.f, 1.f, .7f);
-    o.emitters = DepthOfField::Bounded(o.emitters, 0.f, 2.f, 1.f);
+    o.fire = DepthOfField::Bounded(o.fire, 0.f, 2.f, 1.f);
+    o.fairies = DepthOfField::Bounded(o.fairies, 0.f, 2.f, 1.f);
+    o.glows = DepthOfField::Bounded(o.glows, 0.f, 2.f, 1.f);
     o.path_samples = std::clamp(o.path_samples, 1, 4);
     o.path_bounces = std::clamp(o.path_bounces, 1, 4);
     return o;
@@ -64,7 +71,10 @@ inline void Apply(Options o) {
     radius = o.radius;
     bounce = o.bounce;
     water = o.water;
-    emitters = o.emitters;
+    fire = o.fire;
+    fairies = o.fairies;
+    glows = o.glows;
+    fairy_shadows = o.fairy_shadows;
     path_tracing = o.path_tracing;
     path_samples = o.path_samples;
     path_bounces = o.path_bounces;
@@ -73,8 +83,9 @@ inline void Apply(Options o) {
 }
 inline Options Get() {
     return Sanitize({enabled.load(), shadows.load(), occlusion.load(), radius.load(),
-                     bounce.load(), water.load(), emitters.load(), path_tracing.load(),
-                     path_samples.load(), path_bounces.load(), hide_game_shadows.load()});
+                     bounce.load(), water.load(), fire.load(), path_tracing.load(),
+                     path_samples.load(), path_bounces.load(), hide_game_shadows.load(),
+                     fairies.load(), glows.load(), fairy_shadows.load()});
 }
 
 // Whether presentation.json asks for ray tracing. The Vulkan device is created
@@ -102,6 +113,10 @@ inline constexpr unsigned MaxEmitters = 8;
 // its vertices for it to count as a light.
 inline constexpr float MaxEmitterExtent = 0.35f;
 inline constexpr std::size_t MaxRawEmitters = 512;
+inline constexpr std::size_t MaxGlowCandidates = 32;
+
+// What kind of glow a light comes from; each has its own strength slider.
+enum class Glow : std::uint8_t { Fire, Fairy, Other };
 
 // A glowing effect (fire, fairy, lamp glow) used as a point light.
 struct Emitter {
@@ -109,7 +124,20 @@ struct Emitter {
     std::array<float, 3> color{};
     float weight = 0;                // how much of the effect was drawn here
     float radius = 0;                // world units the light reaches
+    Glow kind = Glow::Other;
+    float strength = 1;              // the kind's slider, times fade in and out
+    bool shadows = true;             // traces shadow rays toward it
 };
+
+// Fire and lamps glow orange to red and strongly coloured. Tatl and most other
+// glows are white, pale or other hues.
+inline bool Warm(const std::array<float, 3>& c) {
+    const float high = std::max({c[0], c[1], c[2]}), low = std::min({c[0], c[1], c[2]});
+    if (!(high > .05f) || (high - low) / high < .45f || c[0] < high) return false;
+    // Red is the highest channel: hue = 60 * (g - b) / (high - low), here within 0..45 degrees.
+    const float hue = 60.f * (c[1] - c[2]) / (high - low);
+    return hue >= -15.f && hue <= 45.f;
+}
 
 using Matrix = CameraMidpoint::Matrix;
 inline std::optional<Matrix> Inverse(const Matrix& m) {
@@ -166,6 +194,7 @@ struct Capture {
         std::array<float, 3> color{};
         float weight = 0;
     };
+    std::optional<Matrix> camera;       // camera-to-world of the pass, when the game provides it
     std::uint64_t frame = 0;
     std::uint32_t depth = 0;            // depth buffer address of the pass
     std::vector<float> clip;            // x, y, z, w per vertex; triangle list
@@ -189,6 +218,7 @@ struct Capture {
         water_clip.clear();
         emitters.clear();
         projection.reset();
+        camera.reset();
         lights.clear();
     }
     // Appends whole triangles; returns how many vertices were taken.
@@ -225,8 +255,11 @@ struct Capture {
         Append(water_clip, vertices, MaxWaterVertices);
     }
     // Additive effects glow: each draw becomes a candidate point light at its centre.
+    // `effect_color` is the draw's colour with its texture, when the caller could
+    // work it out; otherwise the vertex colours are used.
     template <typename Vertices>
-    void AddEmitter(const Vertices& vertices) {
+    void AddEmitter(const Vertices& vertices,
+                    std::optional<std::array<float, 3>> effect_color = std::nullopt) {
         if (vertices.empty() || emitters.size() >= MaxRawEmitters) return;
         RawEmitter e;
         float alpha = 0;
@@ -251,10 +284,11 @@ struct Capture {
             }
         }
         for (auto& c : e.color) c /= alpha;
+        if (effect_color)
+            for (unsigned c = 0; c < 3; ++c) e.color[c] = std::clamp((*effect_color)[c], 0.f, 1.f);
         e.weight = alpha;
         emitters.push_back(e);
     }
-    // Keeps the strongest directional light of the pass.
     // Each lit draw votes for its directional lights, weighted by its vertices.
     // The game turns nearby torches and lamps into per-character directional
     // lights, so the brightest light changes from draw to draw and frame to frame;
@@ -357,6 +391,8 @@ struct Capture {
         return out;
     }
     // Merges nearby effects (one fire is many particles) and keeps the strongest.
+    // Camera-space glows, nearby pieces of one effect merged (fire never merges
+    // with other glows), strongest first. Up to MaxGlowCandidates.
     std::vector<Emitter> ViewEmitters() const {
         std::vector<Emitter> merged;
         if (!projection) return merged;
@@ -366,13 +402,14 @@ struct Capture {
         for (const auto& raw : emitters) {
             const auto p = ToView(*inverse, raw.clip.data());
             if (!p || (*p)[2] > -1.f) continue;
+            const Glow kind = Warm(raw.color) ? Glow::Fire : Glow::Other;
             auto near = std::find_if(merged.begin(), merged.end(), [&](const Emitter& e) {
                 const float dx = e.position[0] - (*p)[0], dy = e.position[1] - (*p)[1],
                             dz = e.position[2] - (*p)[2];
-                return dx * dx + dy * dy + dz * dz < join * join;
+                return e.kind == kind && dx * dx + dy * dy + dz * dz < join * join;
             });
             if (near == merged.end()) {
-                merged.push_back({*p, raw.color, raw.weight, 0});
+                merged.push_back({*p, raw.color, raw.weight, 0, kind});
                 continue;
             }
             const float total = near->weight + raw.weight;
@@ -387,9 +424,130 @@ struct Capture {
         };
         std::sort(merged.begin(), merged.end(),
                   [&](const Emitter& a, const Emitter& b) { return strength(a) > strength(b); });
-        if (merged.size() > MaxEmitters) merged.resize(MaxEmitters);
+        if (merged.size() > MaxGlowCandidates) merged.resize(MaxGlowCandidates);
         for (auto& e : merged) e.radius = std::clamp(180.f + 40.f * std::sqrt(e.weight), 180.f, 520.f);
         return merged;
     }
+};
+
+// Follows glows from frame to frame in world space (using the game's camera),
+// so each light keeps steady: positions are smoothed, lights fade in and out
+// instead of popping, and a glow that moves around (Tatl, other fairies) is told
+// apart from fire and lamps, which stay put.
+class GlowTracker {
+public:
+    struct Track {
+        std::array<float, 3> world{}, smooth{}, color{};
+        float weight = 0, speed = 0, presence = 0;
+        unsigned missed = 0;
+        bool warm = false, moving = false;
+    };
+    static constexpr float Match = 150.f;       // world units a glow may move between frames
+    static constexpr float MovingSpeed = 2.5f;  // world units per frame
+    static constexpr float FireJitter = 8.f;    // flames flicker; faster than this is not a fire
+
+    // `seen`: this pass's glows in camera space. `camera`: camera-to-world.
+    // Tracks advance once per frame; a second eye in the same frame reuses them.
+    std::vector<Emitter> Update(std::uint64_t frame, const std::vector<Emitter>& seen,
+                                const std::optional<Matrix>& camera, const Options& o) {
+        if (!camera) {
+            tracks.clear();
+            return Choose(seen, o);
+        }
+        const auto& m = *camera;
+        // After a gap (ray tracing paused, menus) old tracks would match unrelated glows.
+        if (frame > last_frame + 5 || frame < last_frame) tracks.clear();
+        if (frame != last_frame) {
+            last_frame = frame;
+            std::vector<bool> taken(tracks.size(), false);
+            std::vector<std::size_t> order(seen.size());
+            for (std::size_t i = 0; i < order.size(); ++i) order[i] = i;
+            std::sort(order.begin(), order.end(),
+                      [&](std::size_t a, std::size_t b) { return seen[a].weight > seen[b].weight; });
+            for (const std::size_t i : order) {
+                const auto& e = seen[i];
+                std::array<float, 3> w{};
+                for (unsigned r = 0; r < 3; ++r)
+                    w[r] = float(m[r][0] * e.position[0] + m[r][1] * e.position[1] +
+                                 m[r][2] * e.position[2] + m[r][3]);
+                const bool warm = e.kind == Glow::Fire;
+                std::size_t best = tracks.size();
+                float best_distance = Match;
+                for (std::size_t t = 0; t < tracks.size(); ++t) {
+                    if (taken[t] || tracks[t].warm != warm) continue;
+                    const float d = Distance(tracks[t].world, w);
+                    if (d < best_distance) best_distance = d, best = t;
+                }
+                if (best == tracks.size()) {
+                    tracks.push_back({w, w, e.color, e.weight, 0, .34f, 0, warm, false});
+                    taken.push_back(true);
+                    continue;
+                }
+                auto& t = tracks[best];
+                taken[best] = true;
+                t.speed += (best_distance - t.speed) * .35f;
+                // Once a glow has moved around it stays a moving light.
+                if (t.speed > (warm ? FireJitter : MovingSpeed)) t.moving = true;
+                t.world = w;
+                const float follow = t.moving ? .6f : .25f;
+                for (unsigned c = 0; c < 3; ++c) {
+                    t.smooth[c] += (w[c] - t.smooth[c]) * follow;
+                    t.color[c] += (e.color[c] - t.color[c]) * .3f;
+                }
+                t.weight += (e.weight - t.weight) * .3f;
+                t.presence = std::min(1.f, t.presence + .34f);
+                t.missed = 0;
+            }
+            for (std::size_t t = 0; t < tracks.size(); ++t) {
+                if (taken[t]) continue;
+                tracks[t].presence -= .25f;
+                ++tracks[t].missed;
+            }
+            std::erase_if(tracks, [](const Track& t) { return t.presence <= 0 || t.missed > 15; });
+        }
+        std::vector<Emitter> out;
+        for (const auto& t : tracks) {
+            Emitter e;
+            for (unsigned r = 0; r < 3; ++r) {
+                const float d0 = t.smooth[0] - float(m[0][3]), d1 = t.smooth[1] - float(m[1][3]),
+                            d2 = t.smooth[2] - float(m[2][3]);
+                e.position[r] = float(m[0][r] * d0 + m[1][r] * d1 + m[2][r] * d2);
+            }
+            e.color = t.color;
+            e.weight = t.weight;
+            e.radius = std::clamp(180.f + 40.f * std::sqrt(t.weight), 180.f, 520.f);
+            e.kind = t.moving ? Glow::Fairy : t.warm ? Glow::Fire : Glow::Other;
+            e.strength = t.presence;
+            if (e.position[2] > -1.f) continue;
+            out.push_back(e);
+        }
+        return Choose(out, o);
+    }
+    const std::vector<Track>& Tracks() const { return tracks; }
+
+    // Applies each kind's slider and keeps the strongest MaxEmitters.
+    static std::vector<Emitter> Choose(std::vector<Emitter> lights, const Options& o) {
+        for (auto& e : lights) {
+            const float slider = e.kind == Glow::Fire ? o.fire : e.kind == Glow::Fairy ? o.fairies : o.glows;
+            e.strength *= slider;
+            e.shadows = e.kind != Glow::Fairy || o.fairy_shadows;
+        }
+        std::erase_if(lights, [](const Emitter& e) { return !(e.strength > 1e-3f); });
+        const auto score = [](const Emitter& e) {
+            return e.weight * e.strength * (e.color[0] * .3f + e.color[1] * .59f + e.color[2] * .11f);
+        };
+        std::stable_sort(lights.begin(), lights.end(),
+                         [&](const Emitter& a, const Emitter& b) { return score(a) > score(b); });
+        if (lights.size() > MaxEmitters) lights.resize(MaxEmitters);
+        return lights;
+    }
+
+private:
+    static float Distance(const std::array<float, 3>& a, const std::array<float, 3>& b) {
+        const float x = a[0] - b[0], y = a[1] - b[1], z = a[2] - b[2];
+        return std::sqrt(x * x + y * y + z * z);
+    }
+    std::vector<Track> tracks;
+    std::uint64_t last_frame = 0;
 };
 } // namespace MM3D::RayTracing

@@ -118,6 +118,73 @@ std::optional<MM3D::GroundShadows::Color> SampleTexture(const Pica::RegsInternal
                                       texel.w / 255.f};
 }
 
+// The draw's colour, from its texture combiner evaluated on the CPU at the middle
+// of the draw and halfway to each of its first corners.
+template <typename Vertices>
+std::vector<MM3D::GroundShadows::Color> EvaluateDraw(const Pica::RegsInternal& regs,
+                                                     Memory::MemorySystem& memory,
+                                                     const Vertices& vertices) {
+    std::vector<MM3D::GroundShadows::Color> samples;
+    if (vertices.empty()) return samples;
+    std::array<MM3D::GroundShadows::Stage, 6> stages{};
+    const auto tev = regs.texturing.GetTevStages();
+    for (std::size_t i = 0; i < stages.size(); ++i)
+        stages[i] = {tev[i].sources_raw, tev[i].modifiers_raw, tev[i].ops_raw,
+                     tev[i].const_color, tev[i].scales_raw};
+    MM3D::GroundShadows::Inputs in;
+    in.primary = {0, 0, 0, 0};
+    std::array<std::array<float, 2>, 3> uv_centre{};
+    for (const auto& v : vertices) {
+        for (unsigned k = 0; k < 4; ++k)
+            in.primary[k] += std::clamp(float(v.color[k]), 0.f, 1.f) / float(vertices.size());
+        const std::array<std::array<float, 2>, 3> uv{{{v.tex_coord0[0], v.tex_coord0[1]},
+                                                      {v.tex_coord1[0], v.tex_coord1[1]},
+                                                      {v.tex_coord2[0], v.tex_coord2[1]}}};
+        for (unsigned t = 0; t < 3; ++t)
+            for (unsigned k = 0; k < 2; ++k) uv_centre[t][k] += uv[t][k] / float(vertices.size());
+    }
+    const auto& buffer = regs.texturing.tev_combiner_buffer_color;
+    in.buffer = {buffer.r / 255.f, buffer.g / 255.f, buffer.b / 255.f, buffer.a / 255.f};
+    in.buffer_update_rgb = regs.texturing.tev_combiner_buffer_input.update_mask_rgb;
+    in.buffer_update_alpha = regs.texturing.tev_combiner_buffer_input.update_mask_a;
+    const bool unit2_coord1 = regs.texturing.main_config.texture2_use_coord1 != 0;
+    const std::size_t corners = std::min<std::size_t>(vertices.size(), 6);
+    for (std::size_t c = 0; c <= corners; ++c) {
+        auto sample_in = in;
+        for (unsigned unit = 0; unit < 3; ++unit) {
+            const unsigned set = unit == 2 && unit2_coord1 ? 1 : unit;
+            auto uv = uv_centre[set];
+            if (c > 0) {
+                const auto& v = vertices[c - 1];
+                const std::array<float, 2> corner = set == 0 ? std::array<float, 2>{v.tex_coord0[0], v.tex_coord0[1]}
+                                                  : set == 1 ? std::array<float, 2>{v.tex_coord1[0], v.tex_coord1[1]}
+                                                             : std::array<float, 2>{v.tex_coord2[0], v.tex_coord2[1]};
+                uv = {(uv[0] + corner[0]) * .5f, (uv[1] + corner[1]) * .5f};
+            }
+            if (const auto texel = SampleTexture(regs, memory, unit, uv[0], uv[1]))
+                sample_in.textures[unit] = *texel;
+        }
+        samples.push_back(MM3D::GroundShadows::Evaluate(stages, sample_in));
+    }
+    return samples;
+}
+
+// A glowing draw's colour: its samples averaged by how much each shows.
+template <typename Vertices>
+std::optional<std::array<float, 3>> GlowColor(const Pica::RegsInternal& regs,
+                                              Memory::MemorySystem& memory,
+                                              const Vertices& vertices) {
+    std::array<float, 3> sum{};
+    float total = 0;
+    for (const auto& c : EvaluateDraw(regs, memory, vertices)) {
+        for (unsigned k = 0; k < 3; ++k) sum[k] += c[k] * c[3];
+        total += c[3];
+    }
+    if (!(total > .05f)) return {};
+    for (auto& c : sum) c /= total;
+    return sum;
+}
+
 // Whether the current draw is one of the game's own drop shadows: alpha blended
 // without depth writes, a small flat patch lying level, and dark wherever it
 // shows. `colour` receives the brightest evaluated sample, for the log.
@@ -147,50 +214,8 @@ bool GameDropShadow(const Pica::RegsInternal& regs, Memory::MemorySystem& memory
     }
     if (!MM3D::GroundShadows::FlatLevelPatch(view, up)) return false;
     flat_patch = true;
-
-    std::array<MM3D::GroundShadows::Stage, 6> stages{};
-    const auto tev = regs.texturing.GetTevStages();
-    for (std::size_t i = 0; i < stages.size(); ++i)
-        stages[i] = {tev[i].sources_raw, tev[i].modifiers_raw, tev[i].ops_raw,
-                     tev[i].const_color, tev[i].scales_raw};
-    MM3D::GroundShadows::Inputs in;
-    in.primary = {0, 0, 0, 0};
-    std::array<std::array<float, 2>, 3> uv_centre{};
-    for (const auto& v : vertices) {
-        for (unsigned k = 0; k < 4; ++k)
-            in.primary[k] += std::clamp(float(v.color[k]), 0.f, 1.f) / float(vertices.size());
-        const std::array<std::array<float, 2>, 3> uv{{{v.tex_coord0[0], v.tex_coord0[1]},
-                                                      {v.tex_coord1[0], v.tex_coord1[1]},
-                                                      {v.tex_coord2[0], v.tex_coord2[1]}}};
-        for (unsigned t = 0; t < 3; ++t)
-            for (unsigned k = 0; k < 2; ++k) uv_centre[t][k] += uv[t][k] / float(vertices.size());
-    }
-    const auto& buffer = regs.texturing.tev_combiner_buffer_color;
-    in.buffer = {buffer.r / 255.f, buffer.g / 255.f, buffer.b / 255.f, buffer.a / 255.f};
-    in.buffer_update_rgb = regs.texturing.tev_combiner_buffer_input.update_mask_rgb;
-    in.buffer_update_alpha = regs.texturing.tev_combiner_buffer_input.update_mask_a;
-    const bool unit2_coord1 = regs.texturing.main_config.texture2_use_coord1 != 0;
-
-    // The patch's middle and points halfway to each corner.
-    std::vector<MM3D::GroundShadows::Color> samples;
-    const std::size_t corners = std::min<std::size_t>(vertices.size(), 6);
-    for (std::size_t c = 0; c <= corners; ++c) {
-        auto sample_in = in;
-        for (unsigned unit = 0; unit < 3; ++unit) {
-            const unsigned set = unit == 2 && unit2_coord1 ? 1 : unit;
-            auto uv = uv_centre[set];
-            if (c > 0) {
-                const auto& v = vertices[c - 1];
-                const std::array<float, 2> corner = set == 0 ? std::array<float, 2>{v.tex_coord0[0], v.tex_coord0[1]}
-                                                  : set == 1 ? std::array<float, 2>{v.tex_coord1[0], v.tex_coord1[1]}
-                                                             : std::array<float, 2>{v.tex_coord2[0], v.tex_coord2[1]};
-                uv = {(uv[0] + corner[0]) * .5f, (uv[1] + corner[1]) * .5f};
-            }
-            if (const auto texel = SampleTexture(regs, memory, unit, uv[0], uv[1]))
-                sample_in.textures[unit] = *texel;
-        }
-        samples.push_back(MM3D::GroundShadows::Evaluate(stages, sample_in));
-    }
+    const auto samples = EvaluateDraw(regs, memory, vertices);
+    if (samples.empty()) return false;
     colour = samples.front();
     for (const auto& sample : samples)
         if (MM3D::GroundShadows::Luma(sample) > MM3D::GroundShadows::Luma(colour)) colour = sample;
@@ -1473,7 +1498,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
         if(MM3D::RayTracing::enabled.load() && world_camera && !screen && !sky &&
            rt_capture.depth!=depth_address)rt_capture.Reset(frame,depth_address);
         if(MM3D::RayTracing::enabled.load() && !screen && !sky && rt_capture.depth==depth_address) {
-            if(world_camera)rt_capture.projection=projection;
+            if(world_camera) {
+                rt_capture.projection=projection;
+                // The game's camera-to-world transform, for following glows in the world.
+                auto camera=MM3D::CameraMidpoint::Identity();
+                for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)
+                    camera[r][c]=pica.vs_setup.uniforms.f[70+r][c].ToFloat32();
+                if(MM3D::CameraMidpoint::Rigid(camera))rt_capture.camera=camera;
+            }
             const auto& merger=regs.framebuffer.output_merger;
             // Classify by blend factors: the 3DS often leaves blending on for opaque
             // draws (destination factor Zero). Additive draws glow; others are translucent.
@@ -1485,7 +1517,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(opaque && write_depth_fb && !merger.alpha_test.enable)
                     rt_capture.AddTriangles(vertex_batch);
                 else if(additive)
-                    rt_capture.AddEmitter(vertex_batch);
+                    rt_capture.AddEmitter(vertex_batch,GlowColor(regs,memory,vertex_batch));
                 else if(!opaque && !merger.alpha_test.enable) {
                     // With ray-traced shadows on, the game's own drop shadows would
                     // double them: leave those draws out.
@@ -1574,7 +1606,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     std::vector<std::uint32_t> triangle_colors;
                     const auto triangles=rt_capture.ViewTriangles(&triangle_colors);
                     const auto water=rt.water>0?rt_capture.ViewWater({up[0],up[1],up[2]}):std::vector<float>{};
-                    rt_emitters=rt.emitters>0?rt_capture.ViewEmitters():std::vector<MM3D::RayTracing::Emitter>{};
+                    rt_emitters=rt_glow_tracker.Update(frame,rt_capture.ViewEmitters(),rt_capture.camera,rt);
+                    {
+                        unsigned counts[3]{};
+                        for(const auto& e:rt_emitters)++counts[unsigned(e.kind)];
+                        MM3D::RayTracing::last_fire.store(counts[0]);
+                        MM3D::RayTracing::last_fairies.store(counts[1]);
+                        MM3D::RayTracing::last_glows.store(counts[2]);
+                    }
                     MM3D::RayTracing::last_triangles.store(unsigned(triangles.size()/9));
                     const auto light=rt_capture.ChooseLight(rt_light_previous);
                     rt_light_previous=light;
