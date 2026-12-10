@@ -24,7 +24,7 @@ layout(binding=4,std140) uniform Extra {
     vec4 up;      // camera-space world up; w: known
     vec4 effects; // bounce strength, water strength, emitter strength, bounce reach
     ivec4 counts; // emitters, water present, paths per pixel, bounces per path
-    vec4 emitter_position[8]; // camera space; w: radius
+    vec4 emitter_position[8]; // camera space; w: radius, negative when it casts no shadows
     vec4 emitter_color[8];    // w: intensity
 } x;
 // Path-traced indirect light, ping-ponged by the denoise passes.
@@ -118,7 +118,8 @@ vec3 emitter_light(vec3 position,vec3 n,vec3 origin) {
     for(int i=0;i<x.counts.x;++i) {
         vec3 to=x.emitter_position[i].xyz-position;
         float dist=length(to);
-        float radius=x.emitter_position[i].w;
+        float radius=abs(x.emitter_position[i].w);
+        bool casts=x.emitter_position[i].w>0.0;
         if(dist>=radius || dist<1.0)continue;
         vec3 l=to/dist;
         // Wrapped: normals come from depth and are flat per face, so a plain
@@ -127,7 +128,7 @@ vec3 emitter_light(vec3 position,vec3 n,vec3 origin) {
         if(ndl<=0.0)continue;
         float falloff=1.0-(dist*dist)/(radius*radius);
         falloff*=falloff;
-        if(blocked(origin,l,max(dist-25.0,1.0)))continue;
+        if(casts && blocked(origin,l,max(dist-25.0,1.0)))continue;
         added+=x.emitter_color[i].rgb*(0.6*x.effects.z*x.emitter_color[i].w*ndl*falloff);
     }
     return added;
@@ -888,7 +889,8 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
     options = RayTracing::Sanitize(options);
     const bool shadows = light && options.shadows > 0;
     const bool water = current && current->has_water && options.water > 0;
-    const bool glow = !emitters.empty() && options.emitters > 0;
+    // Each light carries its own strength (its kind's slider, fading in and out).
+    const bool glow = !emitters.empty();
     const bool anything = shadows || options.occlusion > 0 || options.bounce > 0 || water || glow;
     if (!current || !current->built || failed || slot >= targets.size() || !anything ||
         !in.color || !in.depth || !in.color_view || !in.depth_view || !in.width || !in.height ||
@@ -932,17 +934,19 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
     // Per-slot settings the shader reads from a uniform buffer.
     Extra extra{};
     extra.up = in.up;
-    extra.effects = {options.bounce, water ? options.water : 0.f, glow ? options.emitters : 0.f,
+    extra.effects = {options.bounce, water ? options.water : 0.f, glow ? 1.f : 0.f,
                      std::max(options.radius * 3.f, 300.f)};
     const unsigned lights =
         glow ? unsigned(std::min<std::size_t>(emitters.size(), RayTracing::MaxEmitters)) : 0u;
     extra.counts = {int(lights), water ? 1 : 0, options.path_samples, options.path_bounces};
     for (unsigned i = 0; i < lights; ++i) {
         const auto& e = emitters[i];
-        extra.emitter_position[i] = {e.position[0], e.position[1], e.position[2], e.radius};
-        // Keep the effect's hue at full brightness; texture colour is unknown.
+        extra.emitter_position[i] = {e.position[0], e.position[1], e.position[2],
+                                     e.shadows ? e.radius : -e.radius};
+        // Keep the effect's hue at full brightness; its brightness is the strength.
         const float peak = std::max({e.color[0], e.color[1], e.color[2], .05f});
-        extra.emitter_color[i] = {e.color[0] / peak, e.color[1] / peak, e.color[2] / peak, 1.f};
+        extra.emitter_color[i] = {e.color[0] / peak, e.color[1] / peak, e.color[2] / peak,
+                                  e.strength};
     }
     std::memcpy(current->extras[slot].mapped, &extra, sizeof(extra));
 

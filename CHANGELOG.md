@@ -27,6 +27,7 @@
 - Ray-traced shadows fade out in enclosed scenes (forest canopy, interiors) where the scene's light reaches almost nothing, instead of darkening everything. Distant, fogged scenery is no longer darkened.
 - Large glowing effects such as fog and light shafts no longer count as light sources. Light from glowing effects wraps more softly around low-poly models.
 - Ray-traced shadows no longer flicker between frames. The game turns nearby torches into per-character lights, and the brightest of those changed from frame to frame; the shadow light is now the one shared by the most geometry, and it is kept from frame to frame unless another light clearly takes over.
+- Glow lights are split into **fire**, **fairies** and **other glows**, each with its own slider. Glows are followed from frame to frame in the world using the game's camera: positions are smoothed, lights fade in and out instead of popping, and a glow seen moving around (Tatl, other fairies) counts as a fairy. Fire is told apart by its orange-to-red colour, now read from the effect's texture rather than only its vertex colours. Fairy light casts no shadows by default (**Fairies cast shadows** turns them on), since those shadows swing around as the fairy moves.
 - New **Hide the game's own shadows** option (on by default): while ray-traced shadows are on, the dark patches the game draws under characters are left out so shadows do not double up. The log notes the first one left out, and a few flat see-through patches that were kept.
 
 ### Fixed

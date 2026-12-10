@@ -385,11 +385,16 @@ bool Settings::Load(const QString& path) {
         float(object.value("ray_tracing_radius").toDouble(80)),
         float(object.value("ray_tracing_bounce").toDouble(.5)),
         float(object.value("ray_tracing_water").toDouble(.7)),
+        // "ray_tracing_emitters" was the single glow slider before fire, fairies
+        // and other glows were split; it still sets the fire strength.
         float(object.value("ray_tracing_emitters").toDouble(1)),
         object.value("ray_tracing_path").toBool(false),
         object.value("ray_tracing_path_samples").toInt(1),
         object.value("ray_tracing_path_bounces").toInt(2),
-        object.value("ray_tracing_hide_game_shadows").toBool(true)});
+        object.value("ray_tracing_hide_game_shadows").toBool(true),
+        float(object.value("ray_tracing_fairies").toDouble(object.value("ray_tracing_emitters").toDouble(1))),
+        float(object.value("ray_tracing_glows").toDouble(object.value("ray_tracing_emitters").toDouble(1))),
+        object.value("ray_tracing_fairy_shadows").toBool(false)});
     reflections = Reflections::Sanitize({
         object.value("reflections").toBool(false),
         float(object.value("reflections_strength").toDouble(.5)),
@@ -492,7 +497,9 @@ bool Settings::Save(const QString& path) const {
         {"ray_tracing", ray_tracing.enabled}, {"ray_tracing_shadows", ray_tracing.shadows},
         {"ray_tracing_occlusion", ray_tracing.occlusion}, {"ray_tracing_radius", ray_tracing.radius},
         {"ray_tracing_bounce", ray_tracing.bounce}, {"ray_tracing_water", ray_tracing.water},
-        {"ray_tracing_emitters", ray_tracing.emitters}, {"ray_tracing_path", ray_tracing.path_tracing},
+        {"ray_tracing_emitters", ray_tracing.fire}, {"ray_tracing_path", ray_tracing.path_tracing},
+        {"ray_tracing_fairies", ray_tracing.fairies}, {"ray_tracing_glows", ray_tracing.glows},
+        {"ray_tracing_fairy_shadows", ray_tracing.fairy_shadows},
         {"ray_tracing_path_samples", ray_tracing.path_samples},
         {"ray_tracing_path_bounces", ray_tracing.path_bounces},
         {"ray_tracing_hide_game_shadows", ray_tracing.hide_game_shadows},

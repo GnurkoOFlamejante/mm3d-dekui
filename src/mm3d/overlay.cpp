@@ -894,9 +894,16 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     changed|=ImGui::SliderInt("Bounces",&o.path_bounces,1,4);
                     hover_help("How many times light may bounce. Two is usually enough.");
                 }
-                changed|=ImGui::SliderFloat("Light from fire and fairies",&o.emitters,0.f,2.f,"%.2f");
-                hover_help("Glowing effects such as torches, fire and fairies light up their surroundings, "
-                    "with ray-traced shadows. Up to 8 at a time.");
+                changed|=ImGui::SliderFloat("Light from fire",&o.fire,0.f,2.f,"%.2f");
+                hover_help("Torches, flames and orange lamps light up their surroundings, with ray-traced shadows.");
+                changed|=ImGui::SliderFloat("Light from fairies",&o.fairies,0.f,2.f,"%.2f");
+                hover_help("Tatl, other fairies and any glow that moves around. A glow counts as a fairy "
+                    "once it has been seen moving.");
+                changed|=ImGui::Checkbox("Fairies cast shadows",&o.fairy_shadows);
+                hover_help("Shadows from fairy light swing around as the fairy moves. Off by default.");
+                changed|=ImGui::SliderFloat("Light from other glows",&o.glows,0.f,2.f,"%.2f");
+                hover_help("Other glowing effects that stay in place, such as sparkles, magic and lamps "
+                    "that are not orange. Up to 8 lights of all kinds at a time.");
                 changed|=ImGui::SliderFloat("Water reflections",&o.water,0.f,1.f,"%.2f");
                 hover_help("Translucent water surfaces reflect the scene. Reflections of things off screen "
                     "fall back to the sky colour.");
@@ -905,7 +912,8 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     ImGui::TextDisabled("Scene: %u triangles, %u water. Light for shadows: %s",
                         RayTracing::last_triangles.load(),RayTracing::last_water.load(),
                         RayTracing::last_light.load()?"found":"not found");
-                    ImGui::TextDisabled("Glowing lights: %u. Game shadows hidden: %u",RayTracing::last_emitters.load(),
+                    ImGui::TextDisabled("Lights: %u fire, %u fairies, %u other. Game shadows hidden: %u",
+                        RayTracing::last_fire.load(),RayTracing::last_fairies.load(),RayTracing::last_glows.load(),
                         RayTracing::last_hidden_shadows.load());
                 }
             }
