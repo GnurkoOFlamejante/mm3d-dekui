@@ -8,6 +8,7 @@
 #include "mm3d/moving_effect_interpolation.h"
 #ifdef ENABLE_MM3D_PRESENTATION
 #include <map>
+#include <unordered_map>
 #include "mm3d/profiles.h"
 #include "mm3d/mirror_projection_interpolation.h"
 #include "mm3d/atlas_render.h"
@@ -160,6 +161,8 @@ private:
     std::vector<MM3D::RayTracing::Emitter> rt_emitters; // lights of the latest built scene
     MM3D::RayTracing::GlowTracker rt_glow_tracker; // follows glowing effects between frames
     MM3D::RayTracedLighting::Scene rt_scene;       // camera, fog and reflections of the latest scene
+    std::unordered_map<std::uint64_t, MM3D::RayTracing::CutoutMask> rt_cutout_masks; // by texture
+    std::uint64_t rumble_camera_frame = 0; // last frame whose camera the shake detector saw
     // Light used for shadows: kept between frames so shadows cannot flick.
     std::optional<std::array<float, 3>> rt_light_previous, rt_light_scene;
     // The game's drop shadows left out while ray-traced shadows are on.
@@ -173,6 +176,7 @@ private:
         std::optional<MM3D::DepthOfField::Depth> transform;
         bool applied{};
         std::array<float,4> viewport{};
+        std::optional<MM3D::CameraMidpoint::Matrix> camera; // camera-to-world, for motion blur
     } dof_scene;
 
     MM3D::CameraMidpoint::ColorClears midpoint_color_clears;

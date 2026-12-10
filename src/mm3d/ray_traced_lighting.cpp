@@ -32,7 +32,12 @@ layout(binding=4,std140) uniform Extra {
     vec4 temporal;            // new frame's weight (1: no history), unused, frame seed, unused
     vec4 mirror;              // traced floor reflections: strength, reach, floors only, on
     vec4 shafts;              // light shaft colour; w: strength
-    vec4 scene_info;          // share of light-facing pixels lit, shadow softness, unused, unused
+    vec4 scene_info;          // share of light-facing pixels lit, shadow softness, glow halo strength, unused
+    vec4 to_world[3];         // rows: camera space to world space (world up is +y)
+    vec4 sky;                 // shadow tint (brightness 1); w: strength
+    vec4 sun;                 // sun colour; w: glint strength
+    vec4 water_look;          // water colour; w: depth tint strength
+    vec4 extras;              // ripple strength, time, bright-surface gain, cut-outs on
 } x;
 // Path-traced indirect light, ping-ponged by the denoise passes.
 layout(binding=5,rgba16f) uniform image2D indirect_a;
@@ -53,6 +58,10 @@ layout(binding=14,rgba16f) uniform image2D indirect_now;
 layout(binding=15,rgba16f) uniform image2D indirect_before;
 // Three packed per-vertex normals per opaque triangle (the game's smooth normals).
 layout(binding=16,std430) readonly buffer TriangleNormals {uint vertex_normal[];};
+// Cut-out triangles (leaves, grass, fences): three UVs, mask offset and packed
+// mask size, wrap and alpha test; and the masks, one byte per texel.
+layout(binding=17,std430) readonly buffer CutoutRecords {uint cutout_record[];};
+layout(binding=18,std430) readonly buffer CutoutMasks {uint cutout_mask[];};
 layout(push_constant) uniform Params {
     ivec4 rect;
     vec4 depth;      // A, B, W-buffer, clear
@@ -64,6 +73,7 @@ layout(push_constant) uniform Params {
 } p;
 const uint OPAQUE=1u;
 const uint WATER=2u;
+const uint CUTOUT=4u;
 const uint NO_NORMAL=0x80008000u;
 const float FAR=60000.0; // stored distance for the sky
 float distance_at(ivec2 at) {
@@ -131,11 +141,49 @@ vec3 soft_direction(vec3 dir,float spread,inout uint state) {
     float r=sqrt(random(state))*spread,a=random(state)*6.2831853;
     return normalize(dir+(t*cos(a)+b*sin(a))*r);
 }
+int wrap_coord(int v,int size,uint mode) {
+    if(mode==1u)return ((v%size)+size)%size;
+    if(mode==2u) {
+        int period=((v%(2*size))+2*size)%(2*size);
+        return period<size?period:2*size-1-period;
+    }
+    return clamp(v,0,size-1);
+}
+// Whether a ray reaching a cut-out triangle here meets a solid texel: the
+// game's alpha test, on the texture's alpha shrunk into the mask.
+bool cutout_solid(int primitive,vec2 bary) {
+    int base=primitive*8;
+    vec2 uv=vec2(uintBitsToFloat(cutout_record[base]),uintBitsToFloat(cutout_record[base+1]))*(1.0-bary.x-bary.y)+
+            vec2(uintBitsToFloat(cutout_record[base+2]),uintBitsToFloat(cutout_record[base+3]))*bary.x+
+            vec2(uintBitsToFloat(cutout_record[base+4]),uintBitsToFloat(cutout_record[base+5]))*bary.y;
+    uint offset=cutout_record[base+6],info=cutout_record[base+7];
+    int w=int(info&63u)+1,h=int((info>>6)&63u)+1;
+    int s=wrap_coord(int(floor(uv.x*float(w))),w,(info>>12)&3u);
+    int t=h-1-wrap_coord(int(floor(uv.y*float(h))),h,(info>>14)&3u);
+    uint index=offset+uint(t*w+s);
+    uint alpha=(cutout_mask[index>>2]>>((index&3u)*8u))&255u;
+    uint ref=(info>>16)&255u,func=(info>>24)&7u;
+    // PICA alpha test: never, always, ==, !=, <, <=, >, >=
+    if(func==0u)return false;
+    if(func==1u)return true;
+    if(func==2u)return alpha==ref;
+    if(func==3u)return alpha!=ref;
+    if(func==4u)return alpha<ref;
+    if(func==5u)return alpha<=ref;
+    if(func==6u)return alpha>ref;
+    return alpha>=ref;
+}
+// Shadow-type rays: opaque geometry, plus cut-outs where their texture is solid.
 bool blocked(vec3 origin,vec3 direction,float tmax) {
     rayQueryEXT query;
-    rayQueryInitializeEXT(query,scene,gl_RayFlagsOpaqueEXT|gl_RayFlagsTerminateOnFirstHitEXT,
-                          OPAQUE,origin,0.0,direction,tmax);
-    while(rayQueryProceedEXT(query)) {}
+    uint mask=OPAQUE|(x.extras.w>0.5?CUTOUT:0u);
+    rayQueryInitializeEXT(query,scene,gl_RayFlagsTerminateOnFirstHitEXT,mask,origin,0.0,direction,tmax);
+    while(rayQueryProceedEXT(query)) {
+        if(rayQueryGetIntersectionTypeEXT(query,false)==gl_RayQueryCandidateIntersectionTriangleEXT &&
+           cutout_solid(rayQueryGetIntersectionPrimitiveIndexEXT(query,false),
+                        rayQueryGetIntersectionBarycentricsEXT(query,false)))
+            rayQueryConfirmIntersectionEXT(query);
+    }
     return rayQueryGetIntersectionTypeEXT(query,true)!=gl_RayQueryCommittedIntersectionNoneEXT;
 }
 // Distance to the nearest hit, or -1.
@@ -212,6 +260,9 @@ vec3 albedo(vec3 c) {
     float l=max(luma(c),0.08);
     return clamp(c*(0.45/l),0.0,1.0)*min(1.0,l*4.0+0.25);
 }
+// Bounce light from a surface the screen shows: very bright ones (lit windows,
+// lava, glowing crystals) are taken to give off light of their own.
+vec3 emissive(vec3 c) {return c*(1.0+x.extras.z*smoothstep(0.7,0.95,luma(c)));}
 // Light from glowing effects reaching a point, with ray-traced shadows. With
 // soft shadows on, each shadow ray aims at a random point of a small ball.
 vec3 emitter_light(vec3 position,vec3 n,vec3 origin,inout uint state) {
@@ -296,7 +347,7 @@ void main() {
                     vec3 hit=origin+direction*t;
                     vec3 seen;
                     // A surface the screen shows already has its full lighting and texture.
-                    if(visible_color(hit,seen)) {result+=throughput*seen;break;}
+                    if(visible_color(hit,seen)) {result+=throughput*emissive(seen);break;}
                     // Off screen: light it here from its vertex colour, sun, glow and a dim ambient.
                     vec3 hn=triangle_normal(primitive,direction);
                     vec3 surface=mix(vec3(0.45),unpackUnorm4x8(triangle_color[primitive]).rgb,0.6)*0.9;
@@ -375,12 +426,12 @@ void main() {
 #else
 // ---- Composite: shadows, occlusion, bounce light, glow, light shafts, reflections, water ----
 shared uint group_facing,group_blocked;
-// Shiny floors: the screen-space reflections' choice of surfaces (facing up, not
-// grass, not rough), but the reflection is traced, so it also shows what is off screen.
-vec4 floor_reflection(ivec2 at,vec3 position,vec3 n,vec3 flat_n,vec3 base,float d) {
+// How shiny a floor pixel looks: facing up, not grass, not rough. The same test
+// the screen-space reflections use.
+float shininess(ivec2 at,vec3 flat_n,vec3 base,bool floors_only) {
     float up_dot=x.up.w>0.5?dot(flat_n,normalize(x.up.xyz)):flat_n.y;
-    float facing=x.mirror.z>0.5?clamp((up_dot-0.7)/0.2,0.0,1.0):1.0;
-    if(facing<=0.0)return vec4(0.0);
+    float facing=floors_only?clamp((up_dot-0.7)/0.2,0.0,1.0):1.0;
+    if(facing<=0.0)return 0.0;
     float vegetation=smoothstep(0.03,0.09,base.g-max(base.r,base.b));
     float l=max(luma(base),0.04);
     float contrast=0.0;
@@ -389,47 +440,84 @@ vec4 floor_reflection(ivec2 at,vec3 position,vec3 n,vec3 flat_n,vec3 base,float 
         contrast+=abs(luma(texelFetch(color_image,bounded(at+o),0).rgb)-l);
     }
     float roughness=smoothstep(0.08,0.3,contrast*0.25/l);
-    facing*=(1.0-vegetation)*(1.0-0.85*roughness);
-    if(facing<=0.0)return vec4(0.0);
+    return facing*(1.0-vegetation)*(1.0-0.85*roughness);
+}
+// A surface the reflection or a bounce reaches off screen: its vertex colour, lit
+// by the scene's light.
+vec3 offscreen_color(int primitive,vec3 direction) {
+    vec3 hn=triangle_normal(primitive,direction);
+    vec3 surface=mix(vec3(0.45),unpackUnorm4x8(triangle_color[primitive]).rgb,0.6);
+    float sun=p.light.w>0.5?max(dot(hn,p.light.xyz),0.0):0.5;
+    return surface*(0.35+0.65*sun);
+}
+// Reflected colour along a ray from `start`, within `reach`; w: how much to trust it.
+vec4 reflected_color(vec3 start,vec3 r,float reach) {
+    int primitive;
+    float t=trace(start,r,reach,primitive);
+    vec3 col;
+    if(t>=0.0) {
+        if(visible_color(start+r*t,col))return vec4(col,1.0);
+        return vec4(offscreen_color(primitive,r),0.6);
+    }
+    // Nothing within reach: the sky, where the reflection leaves the view.
+    if(r.z>=-0.05)return vec4(0.0);
+    vec3 f=project_point(start+r*20000.0);
+    ivec2 q=ivec2(round(f.xy));
+    if(!inside(q) || distance_at(q)<1e7)return vec4(0.0);
+    return vec4(texelFetch(color_image,q,0).rgb,0.8);
+}
+// Shiny floors, reflected with ray tracing, so what is off screen shows too.
+vec4 floor_reflection(vec3 position,vec3 n,vec3 flat_n,float shiny,float d) {
     vec3 view=normalize(position);
     float c=clamp(-dot(view,n),0.0,1.0);
     float fresnel=0.04+0.96*pow(1.0-c,5.0);
-    float weight=clamp(x.mirror.x*(0.25+0.75*fresnel)*facing,0.0,1.0);
+    float weight=clamp(x.mirror.x*(0.25+0.75*fresnel)*shiny,0.0,1.0);
     vec3 r=reflect(view,n);
-    if(dot(r,flat_n)<=0.0)return vec4(0.0);
-    vec3 start=position+flat_n*max(0.5,d*0.004);
-    int primitive;
-    float t=trace(start,r,x.mirror.y,primitive);
-    vec3 col;
-    if(t>=0.0) {
-        if(!visible_color(start+r*t,col)) {
-            // Off screen: the surface's vertex colour, lit by the scene's light.
-            vec3 hn=triangle_normal(primitive,r);
-            vec3 surface=mix(vec3(0.45),unpackUnorm4x8(triangle_color[primitive]).rgb,0.6);
-            float sun=p.light.w>0.5?max(dot(hn,p.light.xyz),0.0):0.5;
-            col=surface*(0.35+0.65*sun);
-            weight*=0.6;
-        }
-        // Fade out toward the reach instead of cutting off.
-        weight*=1.0-smoothstep(0.75*x.mirror.y,x.mirror.y,t);
-    } else {
-        // Nothing within reach: the sky, where the reflection leaves the view.
-        if(r.z>=-0.05)return vec4(0.0);
-        vec3 f=project_point(start+r*20000.0);
-        ivec2 q=ivec2(round(f.xy));
-        if(!inside(q) || distance_at(q)<1e7)return vec4(0.0);
-        col=texelFetch(color_image,q,0).rgb;
-    }
-    return vec4(col,weight);
+    if(weight<=0.0 || dot(r,flat_n)<=0.0)return vec4(0.0);
+    vec4 col=reflected_color(position+flat_n*max(0.5,d*0.004),r,x.mirror.y);
+    return vec4(col.rgb,weight*col.a);
+}
+// A sun highlight: the light's direction close to the mirror direction.
+float glint(vec3 view,vec3 n,float sharpness) {
+    if(x.sun.w<=0.0 || p.light.w<0.5)return 0.0;
+    return pow(max(dot(reflect(view,n),p.light.xyz),0.0),sharpness)*x.sun.w*p.params.w;
 }
 void composite(ivec2 at) {
-    vec4 color=texelFetch(color_image,at,0);
-    vec3 rgb=color.rgb;
     float d=distance_at(at);
     vec3 view=normalize(direction_at(at));
     vec3 position=d<1e7?position_at(at):view*FAR;
+    // Water along this pixel's view ray. Water lets the depth buffer show what lies
+    // beneath it; translucent layers lying on the ground (blob shadows, decals) do
+    // not, so the surface must be clearly in front of what the screen shows, and
+    // below eye level (translucent layers overhead are not water).
+    float scene_t=d<1e7?d/max(-view.z,1e-3):1e6;
+    float tw=-1.0;
+    vec3 wn=x.up.w>0.5?normalize(x.up.xyz):vec3(0.0,1.0,0.0);
+    if(x.counts.y>0) {
+        float limit=d<1e7?scene_t-max(3.0,scene_t*0.006):1e6;
+        if(limit>1.0)tw=closest(vec3(0.0),view,limit,WATER);
+        if(tw>=0.0 && dot(view*tw,wn)>-1.0)tw=-1.0;
+    }
+    float thickness=tw>=0.0?scene_t-tw:0.0;
+    vec4 color=texelFetch(color_image,at,0);
+    // Ripples: what is seen through the water wavers, in world space so the
+    // pattern stays put when the camera turns.
+    if(tw>=0.0 && x.extras.x>0.0) {
+        vec3 surface=view*tw;
+        vec3 world=vec3(dot(x.to_world[0].xyz,surface)+x.to_world[0].w,
+                        dot(x.to_world[1].xyz,surface)+x.to_world[1].w,
+                        dot(x.to_world[2].xyz,surface)+x.to_world[2].w);
+        float time=x.extras.y;
+        vec2 wave=vec2(sin(world.x*0.045+time*0.21)+sin(world.z*0.063-time*0.17),
+                       sin(world.z*0.051+time*0.19)+sin(world.x*0.057-time*0.23));
+        float amount=x.extras.x*3.0*clamp(thickness/60.0,0.0,1.0)*p.viewport.w/400.0;
+        ivec2 q=bounded(at+ivec2(round(wave*amount)));
+        // Only borrow from what also lies under the water, never from things in front of it.
+        if(distance_at(q)>tw*max(-view.z,1e-3)+2.0)color=texelFetch(color_image,q,0);
+    }
+    vec3 rgb=color.rgb;
     uint state=seed_at(at,2u);
-    float shade=1.0;
+    float shade=1.0,sun_seen=1.0;
     vec3 added=vec3(0.0),shaft=vec3(0.0),n=vec3(0.0),flat_n=vec3(0.0);
     bool surface=false;
     if(d<1e7) {
@@ -452,6 +540,7 @@ void composite(ivec2 at) {
                 if(dark) {
                     atomicAdd(group_blocked,1u);
                     shade*=1.0-p.params.x*p.params.w*smoothstep(0.0,0.3,facing);
+                    sun_seen=0.0;
                 }
             }
         }
@@ -480,7 +569,7 @@ void composite(ivec2 at) {
                     if(hit>=0.0 && hit<p.params.z)hits+=1.0;
                     vec3 c;
                     if(hit>=0.0 && visible_color(origin+direction*hit,c))
-                        gathered+=c*(1.0-hit/reach);
+                        gathered+=emissive(c)*(1.0-hit/reach);
                 } else if(blocked(origin,direction,p.params.z)) {
                     hits+=1.0;
                 }
@@ -506,6 +595,20 @@ void composite(ivec2 at) {
         }
         float amount=x.shafts.w*(1.0-exp(-reach/2500.0))*(lit/6.0)*p.params.w*(1.0-0.75*x.scene_info.x);
         shaft=x.shafts.rgb*amount;
+    }
+    // Glow halos: light from fire, fairies and other glows, scattered by the air
+    // along the view ray up to the surface.
+    vec3 halo=vec3(0.0);
+    if(x.scene_info.z>0.0) {
+        float reach=length(position);
+        for(int i=0;i<x.counts.x;++i) {
+            vec3 e=x.emitter_position[i].xyz;
+            float size=abs(x.emitter_position[i].w)*0.2;
+            float t=clamp(dot(e,view),0.0,reach);
+            float dist=length(e-view*t);
+            halo+=x.emitter_color[i].rgb*(x.emitter_color[i].w*exp(-(dist*dist)/(size*size)));
+        }
+        halo*=x.scene_info.z*0.35;
     }
     // Blend with the previous frames where they show the same surface.
     float stored=d<1e7?min(d,FAR):FAR;
@@ -533,48 +636,41 @@ void composite(ivec2 at) {
             vec3 indirect=imageLoad(indirect_a,at).rgb;
             if(!any(isnan(indirect)) && !any(isinf(indirect)))total+=x.effects.x*indirect;
         }
-        rgb=rgb*shade+albedo(color.rgb)*total;
-        if(x.mirror.w>0.5) {
-            vec4 reflection=floor_reflection(at,position,n,flat_n,color.rgb,d);
-            rgb=mix(rgb,reflection.rgb,reflection.a);
+        // Outdoors, shadowed light is sky light: tint the darkening with the sky's colour.
+        vec3 shade_rgb=vec3(shade);
+        if(x.sky.w>0.0)
+            shade_rgb*=mix(vec3(1.0),x.sky.rgb,clamp((1.0-shade)*1.5,0.0,1.0)*x.sky.w*p.params.w);
+        rgb=rgb*shade_rgb+albedo(color.rgb)*total;
+        if(tw<0.0 && (x.mirror.w>0.5 || x.sun.w>0.0)) {
+            float shiny=shininess(at,flat_n,color.rgb,x.mirror.w>0.5?x.mirror.z>0.5:true);
+            if(shiny>0.0) {
+                if(x.mirror.w>0.5) {
+                    vec4 reflection=floor_reflection(position,n,flat_n,shiny,d);
+                    rgb=mix(rgb,reflection.rgb,reflection.a);
+                }
+                rgb+=x.sun.rgb*(glint(view,n,120.0)*2.5*shiny*sun_seen);
+            }
         }
     }
-    rgb+=shaft;
-    // Water: find the water surface along this pixel's view ray, then reflect.
-    if(x.counts.y>0 && x.effects.y>0.0) {
-        // Water lets the depth buffer show what lies beneath it. Translucent layers
-        // lying on the ground (blob shadows, decals) do not, so the water surface
-        // must be clearly in front of what the screen shows.
-        float scene_t=d<1e7?d/max(-view.z,1e-3):1e6;
-        float limit=d<1e7?scene_t-max(3.0,scene_t*0.006):1e6;
-        float tw=limit>1.0?closest(vec3(0.0),view,limit,WATER):-1.0;
-        vec3 wn=x.up.w>0.5?normalize(x.up.xyz):vec3(0.0,1.0,0.0);
-        // Only water below eye level; translucent layers overhead are not water.
-        if(tw>=0.0 && dot(view*tw,wn)>-1.0)tw=-1.0;
-        if(tw>=0.0) {
-            vec3 water=view*tw;
-            if(dot(wn,view)>0.0)wn=-wn;
-            vec3 r=reflect(view,wn);
-            float c=clamp(-dot(view,wn),0.0,1.0);
+    rgb+=shaft+halo;
+    // Water: depth tint, reflection (off-screen surfaces from their vertex colour)
+    // and the sun's glint.
+    if(tw>=0.0) {
+        if(x.water_look.w>0.0)
+            rgb=mix(rgb,rgb*x.water_look.rgb,(1.0-exp(-thickness/400.0))*x.water_look.w);
+        vec3 water=view*tw;
+        vec3 up_n=dot(wn,view)>0.0?-wn:wn;
+        vec3 r=reflect(view,up_n);
+        vec3 start=water+up_n*0.5;
+        if(x.effects.y>0.0) {
+            float c=clamp(-dot(view,up_n),0.0,1.0);
             float fresnel=0.02+0.98*pow(1.0-c,5.0);
             float weight=clamp(x.effects.y*(0.35+0.65*fresnel),0.0,1.0);
-            vec3 start=water+wn*0.5;
-            float hit=closest(start,r,20000.0,OPAQUE);
-            vec3 reflected;
-            if(!(hit>=0.0 && visible_color(start+r*hit,reflected))) {
-                // Sky or something off screen: use the screen colour where the
-                // reflected direction leaves the view, usually the sky.
-                if(r.z<-0.05) {
-                    vec3 far=project_point(start+r*20000.0);
-                    reflected=texelFetch(color_image,bounded(ivec2(round(far.xy))),0).rgb;
-                    weight*=hit>=0.0?0.5:0.8;
-                } else {
-                    reflected=rgb;
-                    weight=0.0;
-                }
-            }
-            rgb=mix(rgb,reflected,weight);
+            vec4 reflected=reflected_color(start,r,20000.0);
+            rgb=mix(rgb,reflected.rgb,weight*reflected.a);
         }
+        float spark=glint(view,up_n,400.0)*4.0;
+        if(spark>0.002 && !blocked(start,p.light.xyz,20000.0))rgb+=x.sun.rgb*spark;
     }
     // Keep the game's own colour rather than writing black for an invalid result.
     if(any(isnan(rgb))||any(isinf(rgb)))rgb=color.rgb;
@@ -606,8 +702,10 @@ struct Extra {
     std::array<std::array<float, 4>, RayTracing::MaxEmitters> emitter_position, emitter_color;
     std::array<std::array<float, 4>, 3> reproject;
     std::array<float, 4> history_projection, history_viewport, temporal, mirror, shafts, scene_info;
+    std::array<std::array<float, 4>, 3> to_world;
+    std::array<float, 4> sky, sun, water_look, extras;
 };
-static_assert(sizeof(Extra) == 48 + 32 * RayTracing::MaxEmitters + 48 + 6 * 16); // std140 layout
+static_assert(sizeof(Extra) == 48 + 32 * RayTracing::MaxEmitters + 48 + 6 * 16 + 48 + 4 * 16); // std140
 constexpr float HistoryWeight = .2f; // the new frame's share when frames are blended
 constexpr unsigned FrameCount = 4;
 vk::DeviceSize AlignUp(vk::DeviceSize x, vk::DeviceSize a) {
@@ -615,11 +713,13 @@ vk::DeviceSize AlignUp(vk::DeviceSize x, vk::DeviceSize a) {
 }
 // Acceleration-structure inputs use the C structs: their geometry unions are
 // plain C unions, independent of vulkan-hpp's constructor settings.
-VkAccelerationStructureGeometryKHR TriangleGeometry(VkDeviceAddress vertices, u32 triangles) {
+// `opaque`: hits commit at once. Cut-outs are not, so rays can test their alpha.
+VkAccelerationStructureGeometryKHR TriangleGeometry(VkDeviceAddress vertices, u32 triangles,
+                                                   bool opaque = true) {
     VkAccelerationStructureGeometryKHR g{};
     g.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
     g.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-    g.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+    g.flags = opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : VkGeometryFlagsKHR(0);
     auto& t = g.geometry.triangles;
     t.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
     t.vertexFormat = VK_FORMAT_R32G32B32_SFLOAT;
@@ -709,7 +809,7 @@ bool RayTracedLighting::Initialize() {
             1, props.get<vk::PhysicalDeviceAccelerationStructurePropertiesKHR>()
                    .minAccelerationStructureScratchOffsetAlignment);
 
-        const std::array<vk::DescriptorSetLayoutBinding, 17> bindings{{
+        const std::array<vk::DescriptorSetLayoutBinding, 19> bindings{{
             {0, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
             {1, vk::DescriptorType::eCombinedImageSampler, 1, vk::ShaderStageFlagBits::eCompute},
             {2, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
@@ -726,7 +826,9 @@ bool RayTracedLighting::Initialize() {
             {13, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
             {14, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
             {15, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eCompute},
-            {16, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}}};
+            {16, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {17, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute},
+            {18, vk::DescriptorType::eStorageBuffer, 1, vk::ShaderStageFlagBits::eCompute}}};
         set_layout = d.createDescriptorSetLayout(
             {.bindingCount = u32(bindings.size()), .pBindings = bindings.data()});
         constexpr u32 sets = FrameCount * 2;
@@ -735,7 +837,7 @@ bool RayTracedLighting::Initialize() {
             {vk::DescriptorType::eStorageImage, sets * 9},
             {vk::DescriptorType::eAccelerationStructureKHR, sets},
             {vk::DescriptorType::eUniformBuffer, sets},
-            {vk::DescriptorType::eStorageBuffer, sets * 4}}};
+            {vk::DescriptorType::eStorageBuffer, sets * 6}}};
         pool = d.createDescriptorPool(
             {.maxSets = sets, .poolSizeCount = u32(sizes.size()), .pPoolSizes = sizes.data()});
         const vk::PushConstantRange range{vk::ShaderStageFlagBits::eCompute, 0, sizeof(Params)};
@@ -956,6 +1058,9 @@ void RayTracedLighting::Destroy(Level& l) {
 void RayTracedLighting::Destroy(Frame& f) {
     Destroy(f.opaque);
     Destroy(f.water);
+    Destroy(f.cutout);
+    Destroy(f.cutout_records);
+    Destroy(f.cutout_masks);
     instance.GetDevice().destroyAccelerationStructureKHR(f.tlas);
     f.tlas = nullptr;
     Destroy(f.instances);
@@ -967,12 +1072,12 @@ void RayTracedLighting::Destroy(Frame& f) {
 }
 
 // Sizes a bottom level of a free frame for at least `triangles`.
-void RayTracedLighting::Reserve(Level& l, std::size_t triangles) {
+void RayTracedLighting::Reserve(Level& l, std::size_t triangles, bool opaque) {
     if (l.capacity >= triangles && l.blas) return;
     Destroy(l);
     const std::size_t capacity = std::max<std::size_t>(triangles + triangles / 2, 1024);
-    const auto sizes = BuildSizes(instance.GetDevice(), TriangleGeometry(0, u32(capacity)), false,
-                                  u32(capacity));
+    const auto sizes = BuildSizes(instance.GetDevice(), TriangleGeometry(0, u32(capacity), opaque),
+                                  false, u32(capacity));
     // The path tracer also reads the vertices, to find the normal of what it hits.
     l.vertices = CreateBuffer(capacity * 9 * sizeof(float),
                               vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR |
@@ -992,13 +1097,26 @@ void RayTracedLighting::Reserve(Level& l, std::size_t triangles) {
     l.scratch = sizes.buildScratchSize;
 }
 
-void RayTracedLighting::Reserve(Frame& f, std::size_t opaque, std::size_t water) {
+void RayTracedLighting::Reserve(Frame& f, std::size_t opaque, std::size_t water,
+                                std::size_t cutout, std::size_t mask_bytes) {
     const auto d = instance.GetDevice();
     Reserve(f.opaque, opaque);
     if (water) Reserve(f.water, water);
+    if (cutout) Reserve(f.cutout, cutout, false);
+    // Always present (the shader binds them), grown as needed.
+    const vk::DeviceSize records = std::max<std::size_t>(cutout, 64) * RayTracing::CutoutRecordWords * 4;
+    if (f.cutout_records.size < records) {
+        Destroy(f.cutout_records);
+        f.cutout_records = CreateBuffer(records + records / 2, vk::BufferUsageFlagBits::eStorageBuffer, true, false);
+    }
+    const vk::DeviceSize masks = std::max<std::size_t>(mask_bytes, 4096) + 4;
+    if (f.cutout_masks.size < masks) {
+        Destroy(f.cutout_masks);
+        f.cutout_masks = CreateBuffer(masks + masks / 2, vk::BufferUsageFlagBits::eStorageBuffer, true, false);
+    }
     if (!f.tlas) {
-        const auto sizes = BuildSizes(d, InstanceGeometry(0), true, 2);
-        f.instances = CreateBuffer(2 * sizeof(VkAccelerationStructureInstanceKHR),
+        const auto sizes = BuildSizes(d, InstanceGeometry(0), true, 3);
+        f.instances = CreateBuffer(3 * sizeof(VkAccelerationStructureInstanceKHR),
                                    vk::BufferUsageFlagBits::eAccelerationStructureBuildInputReadOnlyKHR,
                                    true);
         f.tlas_storage = CreateBuffer(sizes.accelerationStructureSize,
@@ -1010,7 +1128,7 @@ void RayTracedLighting::Reserve(Frame& f, std::size_t opaque, std::size_t water)
     }
     // Builds run one after another and share one scratch buffer.
     const vk::DeviceSize scratch =
-        std::max({f.opaque.scratch, f.water.scratch, f.tlas_scratch}) + scratch_alignment;
+        std::max({f.opaque.scratch, f.water.scratch, f.cutout.scratch, f.tlas_scratch}) + scratch_alignment;
     if (f.scratch.size < scratch) {
         Destroy(f.scratch);
         f.scratch = CreateBuffer(scratch, vk::BufferUsageFlagBits::eStorageBuffer, false);
@@ -1045,17 +1163,22 @@ RayTracedLighting::Frame* RayTracedLighting::Acquire() {
     return oldest->get();
 }
 
-bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std::uint32_t> colors,
-                              std::span<const std::uint32_t> normals, std::span<const float> water) {
+bool RayTracedLighting::Build(const Geometry& g) {
+    const auto opaque = g.opaque;
+    const auto colors = g.colors;
+    const auto normals = g.normals;
+    const auto water = g.water;
     current = nullptr;
     const std::size_t count = opaque.size() / 9;
     const std::size_t water_count = water.size() / 9;
+    const std::size_t cutout_count =
+        std::min(g.cutout.size() / 9, g.cutout_records.size() / RayTracing::CutoutRecordWords);
     if (!count || !Initialize()) return false;
     manager.EndRendering();
     scheduler.FlushReplay();
     try {
         Frame* f = Acquire();
-        Reserve(*f, count, water_count);
+        Reserve(*f, count, water_count, cutout_count, g.cutout_masks.size());
         // The frame is idle, so the shadow counts from its last use are complete.
         for (unsigned slot = 0; slot < f->stats.size(); ++slot) {
             auto* counts = static_cast<u32*>(f->stats[slot].mapped);
@@ -1075,8 +1198,14 @@ bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std
             normal_out[i] = i < normals.size() ? normals[i] : RayTracing::NoNormal;
         if (water_count)
             std::memcpy(f->water.vertices.mapped, water.data(), water_count * 9 * sizeof(float));
+        if (cutout_count) {
+            std::memcpy(f->cutout.vertices.mapped, g.cutout.data(), cutout_count * 9 * sizeof(float));
+            std::memcpy(f->cutout_records.mapped, g.cutout_records.data(),
+                        cutout_count * RayTracing::CutoutRecordWords * sizeof(std::uint32_t));
+            std::memcpy(f->cutout_masks.mapped, g.cutout_masks.data(), g.cutout_masks.size());
+        }
         const auto d = instance.GetDevice();
-        std::array<VkAccelerationStructureInstanceKHR, 2> instances{};
+        std::array<VkAccelerationStructureInstanceKHR, 3> instances{};
         const auto place = [&](VkAccelerationStructureInstanceKHR& out,
                                vk::AccelerationStructureKHR blas, u32 mask) {
             out.transform.matrix[0][0] = out.transform.matrix[1][1] = out.transform.matrix[2][2] = 1.f;
@@ -1085,18 +1214,23 @@ bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std
             out.accelerationStructureReference =
                 d.getAccelerationStructureAddressKHR({.accelerationStructure = blas});
         };
-        place(instances[0], f->opaque.blas, 0x01);
-        if (water_count) place(instances[1], f->water.blas, 0x02);
-        const u32 instance_count = water_count ? 2 : 1;
+        u32 instance_count = 0;
+        place(instances[instance_count++], f->opaque.blas, 0x01);
+        if (water_count) place(instances[instance_count++], f->water.blas, 0x02);
+        if (cutout_count) place(instances[instance_count++], f->cutout.blas, 0x04);
         std::memcpy(f->instances.mapped, instances.data(), sizeof(instances[0]) * instance_count);
         f->tick = scheduler.CurrentTick();
         f->built = true;
         f->has_water = water_count > 0;
+        f->has_cutouts = cutout_count > 0;
         current = f;
 
         const auto scratch = AlignUp(f->scratch.address, scratch_alignment);
         scheduler.Record([opaque_blas = static_cast<VkAccelerationStructureKHR>(f->opaque.blas),
                           water_blas = static_cast<VkAccelerationStructureKHR>(f->water.blas),
+                          cutout_blas = static_cast<VkAccelerationStructureKHR>(f->cutout.blas),
+                          cutout_vertices = f->cutout.vertices.address,
+                          cutout_count = u32(cutout_count),
                           tlas = static_cast<VkAccelerationStructureKHR>(f->tlas),
                           opaque_vertices = f->opaque.vertices.address,
                           water_vertices = f->water.vertices.address,
@@ -1116,8 +1250,8 @@ bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std
                                     {}, barrier, {}, {});
             };
             const auto build_bottom = [&](VkAccelerationStructureKHR blas, VkDeviceAddress vertices,
-                                          u32 triangles) {
-                const auto geometry = TriangleGeometry(vertices, triangles);
+                                          u32 triangles, bool opaque = true) {
+                const auto geometry = TriangleGeometry(vertices, triangles, opaque);
                 const auto info = BuildInfo(geometry, false, blas, scratch);
                 VkAccelerationStructureBuildRangeInfoKHR range{};
                 range.primitiveCount = triangles;
@@ -1131,6 +1265,10 @@ bool RayTracedLighting::Build(std::span<const float> opaque, std::span<const std
             if (water_count) {
                 serialize(vk::PipelineStageFlagBits::eAccelerationStructureBuildKHR);
                 build_bottom(water_blas, water_vertices, water_count);
+            }
+            if (cutout_count) {
+                serialize(vk::PipelineStageFlagBits::eAccelerationStructureBuildKHR);
+                build_bottom(cutout_blas, cutout_vertices, cutout_count, false);
             }
             serialize(vk::PipelineStageFlagBits::eAccelerationStructureBuildKHR);
             const auto tlas_geometry = InstanceGeometry(instances);
@@ -1161,14 +1299,16 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
                               RayTracing::Options options, const Scene& scene) {
     options = RayTracing::Sanitize(options);
     const bool shadows = light && options.shadows > 0;
-    const bool water = current && current->has_water && options.water > 0;
+    const bool water = current && current->has_water &&
+                       (options.water > 0 || options.water_depth > 0 || options.ripples > 0 ||
+                        (light && options.glints > 0));
     // Each light carries its own strength (its kind's slider, fading in and out).
     const bool glow = !emitters.empty();
     const auto mirror = Reflections::Sanitize(scene.reflections);
     const bool reflect = options.reflections && mirror.enabled && mirror.strength > 0;
     const bool shafts = light && options.shafts > 0;
     const bool anything = shadows || options.occlusion > 0 || options.bounce > 0 || water || glow ||
-                          reflect || shafts;
+                          reflect || shafts || (light && options.glints > 0);
     if (!current || !current->built || failed || slot >= targets.size() || !anything ||
         !in.color || !in.depth || !in.color_view || !in.depth_view || !in.width || !in.height ||
         in.width > 8192 || in.height > 8192 || in.rect[0] < 0 || in.rect[1] < 0 ||
@@ -1251,7 +1391,31 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
     }
     extra.shafts = {shaft_color[0], shaft_color[1], shaft_color[2], shafts ? options.shafts : 0.f};
     extra.scene_info = {slot < open_scene.size() ? open_scene[slot] : 1.f, options.softness * .08f,
-                        0.f, 0.f};
+                        glow ? options.halos : 0.f, 0.f};
+    extra.to_world = {{{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}};
+    if (scene.camera)
+        for (unsigned r = 0; r < 3; ++r)
+            for (unsigned c = 0; c < 4; ++c) extra.to_world[r][c] = float((*scene.camera)[r][c]);
+    // Shadow tint: the fog's colour (the game's sky haze), else a daylight blue,
+    // at brightness 1 so only the hue changes.
+    std::array<float, 3> sky{.62f, .78f, 1.f};
+    if (scene.fog) sky = *scene.fog;
+    {
+        const float l = std::max(sky[0] * .299f + sky[1] * .587f + sky[2] * .114f, .05f);
+        for (auto& c : sky) c = std::min(c / l, 1.6f);
+    }
+    extra.sky = {sky[0], sky[1], sky[2], light ? options.sky_tint : 0.f};
+    extra.sun = {1.f, .95f, .85f, light ? options.glints : 0.f};
+    // Deep water darkens toward its own colour, kept from going too dark.
+    std::array<float, 3> water_tint{.35f, .6f, .6f};
+    if (scene.water) {
+        const auto& w = *scene.water;
+        const float peak = std::max({w[0], w[1], w[2], .05f});
+        for (unsigned c = 0; c < 3; ++c) water_tint[c] = std::clamp(w[c] / peak * .65f, .15f, .9f);
+    }
+    extra.water_look = {water_tint[0], water_tint[1], water_tint[2], options.water_depth};
+    extra.extras = {options.ripples, float(scene.frame % 100000) * .5f, options.emissive,
+                    options.cutouts && current->has_cutouts ? 1.f : 0.f};
     extra.effects = {options.bounce, water ? options.water : 0.f, glow ? 1.f : 0.f,
                      std::max(options.radius * 3.f, 300.f)};
     const unsigned lights =
@@ -1281,6 +1445,8 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
     const vk::DescriptorBufferInfo vertices_info{current->opaque.vertices.buffer, 0, VK_WHOLE_SIZE};
     const vk::DescriptorBufferInfo stats_info{current->stats[slot].buffer, 0, 2 * sizeof(u32)};
     const vk::DescriptorBufferInfo normals_info{current->opaque.normals.buffer, 0, VK_WHOLE_SIZE};
+    const vk::DescriptorBufferInfo cutout_records_info{current->cutout_records.buffer, 0, VK_WHOLE_SIZE};
+    const vk::DescriptorBufferInfo cutout_masks_info{current->cutout_masks.buffer, 0, VK_WHOLE_SIZE};
     const unsigned now = history->current, before = now ^ 1u;
     const std::array<vk::DescriptorImageInfo, 6> history_info{{
         {{}, history->light[now].view, vk::ImageLayout::eGeneral},
@@ -1327,7 +1493,13 @@ bool RayTracedLighting::Shade(unsigned slot, const SceneEffects::Input& in,
                                .pImageInfo = history_info.data()},
         vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 16, .descriptorCount = 1,
                                .descriptorType = vk::DescriptorType::eStorageBuffer,
-                               .pBufferInfo = &normals_info}};
+                               .pBufferInfo = &normals_info},
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 17, .descriptorCount = 1,
+                               .descriptorType = vk::DescriptorType::eStorageBuffer,
+                               .pBufferInfo = &cutout_records_info},
+        vk::WriteDescriptorSet{.dstSet = set, .dstBinding = 18, .descriptorCount = 1,
+                               .descriptorType = vk::DescriptorType::eStorageBuffer,
+                               .pBufferInfo = &cutout_masks_info}};
     d.updateDescriptorSets(writes, {});
 
     const std::array<float, 3> direction = light.value_or(std::array<float, 3>{0.f, 1.f, 0.f});

@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -37,6 +38,13 @@ struct Options {
     float softness = .35f;  // shadow edge softness, 0 (sharp) ..1
     float shafts = .4f;     // light shafts through fog, 0..1
     bool reflections = true; // trace floor reflections instead of screen-space ones
+    bool cutouts = true;     // leaves, grass and fences (alpha-tested) cast shadows
+    float sky_tint = .5f;    // shadows outdoors take the sky's colour, 0..1
+    float glints = .5f;      // sun highlights on water and shiny floors, 0..1
+    float water_depth = .5f; // deep water gets darker, 0..1
+    float ripples = .3f;     // what is seen through water wavers, 0..1
+    float emissive = .5f;    // bright surfaces (lit windows, lava) cast extra bounce light, 0..2
+    float halos = .5f;       // glow around fire and fairies in the air, 0..1
 };
 inline std::atomic<bool> enabled{false};
 inline std::atomic<float> shadows{.6f}, occlusion{.4f}, radius{80.f}, bounce{.5f}, water{.7f},
@@ -44,6 +52,9 @@ inline std::atomic<float> shadows{.6f}, occlusion{.4f}, radius{80.f}, bounce{.5f
 inline std::atomic<bool> fairy_shadows{false};
 inline std::atomic<bool> temporal{true}, traced_reflections{true};
 inline std::atomic<float> softness{.35f}, shafts{.4f};
+inline std::atomic<bool> cutouts{true};
+inline std::atomic<float> sky_tint{.5f}, glints{.5f}, water_depth{.5f}, ripples{.3f}, emissive{.5f},
+    halos{.5f};
 inline std::atomic<bool> path_tracing{false};
 inline std::atomic<int> path_samples{1}, path_bounces{2};
 inline std::atomic<bool> hide_game_shadows{true};
@@ -56,6 +67,7 @@ inline std::atomic<unsigned> last_emitters{0};   // glowing effects lighting the
 inline std::atomic<unsigned> last_fire{0}, last_fairies{0}, last_glows{0}; // the same, by kind
 inline std::atomic<unsigned> last_water{0};      // water triangles in the latest scene
 inline std::atomic<unsigned> last_hidden_shadows{0}; // game drop shadows left out of the latest frame
+inline std::atomic<unsigned> last_cutouts{0};        // leaf, grass and fence triangles in the latest scene
 
 inline Options Sanitize(Options o) {
     o.shadows = DepthOfField::Bounded(o.shadows, 0.f, 1.f, .6f);
@@ -68,6 +80,12 @@ inline Options Sanitize(Options o) {
     o.glows = DepthOfField::Bounded(o.glows, 0.f, 2.f, 1.f);
     o.softness = DepthOfField::Bounded(o.softness, 0.f, 1.f, .35f);
     o.shafts = DepthOfField::Bounded(o.shafts, 0.f, 1.f, .4f);
+    o.sky_tint = DepthOfField::Bounded(o.sky_tint, 0.f, 1.f, .5f);
+    o.glints = DepthOfField::Bounded(o.glints, 0.f, 1.f, .5f);
+    o.water_depth = DepthOfField::Bounded(o.water_depth, 0.f, 1.f, .5f);
+    o.ripples = DepthOfField::Bounded(o.ripples, 0.f, 1.f, .3f);
+    o.emissive = DepthOfField::Bounded(o.emissive, 0.f, 2.f, .5f);
+    o.halos = DepthOfField::Bounded(o.halos, 0.f, 1.f, .5f);
     o.path_samples = std::clamp(o.path_samples, 1, 4);
     o.path_bounces = std::clamp(o.path_bounces, 1, 4);
     return o;
@@ -87,6 +105,13 @@ inline void Apply(Options o) {
     softness = o.softness;
     shafts = o.shafts;
     traced_reflections = o.reflections;
+    cutouts = o.cutouts;
+    sky_tint = o.sky_tint;
+    glints = o.glints;
+    water_depth = o.water_depth;
+    ripples = o.ripples;
+    emissive = o.emissive;
+    halos = o.halos;
     path_tracing = o.path_tracing;
     path_samples = o.path_samples;
     path_bounces = o.path_bounces;
@@ -98,7 +123,9 @@ inline Options Get() {
                      bounce.load(), water.load(), fire.load(), path_tracing.load(),
                      path_samples.load(), path_bounces.load(), hide_game_shadows.load(),
                      fairies.load(), glows.load(), fairy_shadows.load(), temporal.load(),
-                     softness.load(), shafts.load(), traced_reflections.load()});
+                     softness.load(), shafts.load(), traced_reflections.load(), cutouts.load(),
+                     sky_tint.load(), glints.load(), water_depth.load(), ripples.load(),
+                     emissive.load(), halos.load()});
 }
 
 // Whether presentation.json asks for ray tracing. The Vulkan device is created
@@ -127,6 +154,51 @@ inline constexpr unsigned MaxEmitters = 8;
 inline constexpr float MaxEmitterExtent = 0.35f;
 inline constexpr std::size_t MaxRawEmitters = 512;
 inline constexpr std::size_t MaxGlowCandidates = 32;
+inline constexpr std::size_t MaxCutoutVertices = 600000;
+inline constexpr std::size_t MaxCutoutMaskBytes = 4u << 20;
+inline constexpr unsigned CutoutMaskSize = 64; // largest mask side, texels
+inline constexpr unsigned CutoutRecordWords = 8;
+
+// A cut-out texture's alpha, shrunk to at most CutoutMaskSize a side, rows in
+// the texture's memory order (the same order as the shader's lookup).
+struct CutoutMask {
+    unsigned width = 0, height = 0;
+    std::vector<std::uint8_t> alpha;
+};
+// How a cut-out triangle samples its mask and tests alpha (PICA compare function).
+struct CutoutTest {
+    unsigned wrap_s = 0, wrap_t = 0; // 0 clamp, 1 repeat, 2 mirrored repeat
+    unsigned func = 7, ref = 0;      // PICA alpha test: function and reference 0..255
+};
+inline std::uint32_t PackCutoutInfo(unsigned w, unsigned h, const CutoutTest& t) {
+    return ((w - 1) & 63u) | (((h - 1) & 63u) << 6) | ((t.wrap_s & 3u) << 12) |
+           ((t.wrap_t & 3u) << 14) | ((t.ref & 255u) << 16) | ((t.func & 7u) << 24);
+}
+// Mirror of the shader's test, for checks: whether the texel at (u, v) is solid.
+inline bool CutoutSolid(const CutoutMask& m, const CutoutTest& t, float u, float v) {
+    const auto wrap = [](int x, int size, unsigned mode) {
+        if (mode == 1) return ((x % size) + size) % size;
+        if (mode == 2) {
+            const int period = ((x % (2 * size)) + 2 * size) % (2 * size);
+            return period < size ? period : 2 * size - 1 - period;
+        }
+        return std::clamp(x, 0, size - 1);
+    };
+    const int w = int(m.width), h = int(m.height);
+    const int s = wrap(int(std::floor(u * float(w))), w, t.wrap_s);
+    const int r = h - 1 - wrap(int(std::floor(v * float(h))), h, t.wrap_t);
+    const unsigned a = m.alpha[std::size_t(r) * m.width + std::size_t(s)];
+    switch (t.func) {
+    case 0: return false;
+    case 1: return true;
+    case 2: return a == t.ref;
+    case 3: return a != t.ref;
+    case 4: return a < t.ref;
+    case 5: return a <= t.ref;
+    case 6: return a > t.ref;
+    default: return a >= t.ref;
+    }
+}
 
 // What kind of glow a light comes from; each has its own strength slider.
 enum class Glow : std::uint8_t { Fire, Fairy, Other };
@@ -258,6 +330,16 @@ struct Capture {
     std::vector<std::uint32_t> colors;  // per triangle: average vertex colour, RGBA8
     std::vector<std::uint32_t> normals; // per vertex: packed camera-space normal, or NoNormal
     std::optional<std::array<float, 3>> fog_color; // the game's fog colour this pass
+    // Alpha-tested draws (leaves, grass, fences): positions, then per triangle
+    // CutoutRecordWords words (three UVs, mask offset, packed size and test), and
+    // the masks they use, one byte per texel.
+    std::vector<float> cutout_clip;
+    std::vector<std::uint32_t> cutout_records;
+    std::vector<std::uint8_t> cutout_masks;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> cutout_offsets; // mask key, byte offset
+    // Colour of the translucent surfaces that may be water, weighted by coverage.
+    std::array<float, 3> water_color_sum{};
+    float water_color_weight = 0;
     std::vector<float> water_clip;      // translucent surfaces that may be water
     std::vector<RawEmitter> emitters;   // additive (glowing) effects
     std::optional<Matrix> projection;   // raw world projection (clip = P * view)
@@ -276,6 +358,12 @@ struct Capture {
         colors.clear();
         normals.clear();
         fog_color.reset();
+        cutout_clip.clear();
+        cutout_records.clear();
+        cutout_masks.clear();
+        cutout_offsets.clear();
+        water_color_sum = {};
+        water_color_weight = 0;
         water_clip.clear();
         emitters.clear();
         projection.reset();
@@ -321,8 +409,68 @@ struct Capture {
     // Alpha-blended surfaces: water, but also glass, smoke and decals. Only large
     // horizontal triangles are kept as water when the scene is built.
     template <typename Vertices>
-    void AddWater(const Vertices& vertices) {
-        Append(water_clip, vertices, MaxWaterVertices);
+    void AddWater(const Vertices& vertices,
+                  std::optional<std::array<float, 3>> color = std::nullopt) {
+        const std::size_t taken = Append(water_clip, vertices, MaxWaterVertices);
+        if (color && taken) {
+            for (unsigned c = 0; c < 3; ++c) water_color_sum[c] += (*color)[c] * float(taken);
+            water_color_weight += float(taken);
+        }
+    }
+    std::optional<std::array<float, 3>> WaterColor() const {
+        if (!(water_color_weight > 0)) return {};
+        return std::array<float, 3>{water_color_sum[0] / water_color_weight,
+                                    water_color_sum[1] / water_color_weight,
+                                    water_color_sum[2] / water_color_weight};
+    }
+    // An alpha-tested draw. `key` names its mask (same texture, same key); the
+    // mask is copied into this pass once. UVs come from texture coordinate 0.
+    template <typename Vertices>
+    void AddCutout(const Vertices& vertices, std::uint64_t key, const CutoutMask& mask,
+                   const CutoutTest& test) {
+        if (!mask.width || !mask.height || mask.width > CutoutMaskSize ||
+            mask.height > CutoutMaskSize || mask.alpha.size() != std::size_t(mask.width) * mask.height)
+            return;
+        std::uint32_t offset = 0;
+        auto known = std::find_if(cutout_offsets.begin(), cutout_offsets.end(),
+                                  [&](const auto& e) { return e.first == key; });
+        if (known != cutout_offsets.end()) {
+            offset = known->second;
+        } else {
+            if (cutout_masks.size() + mask.alpha.size() > MaxCutoutMaskBytes) return;
+            offset = std::uint32_t(cutout_masks.size());
+            cutout_masks.insert(cutout_masks.end(), mask.alpha.begin(), mask.alpha.end());
+            cutout_offsets.push_back({key, offset});
+        }
+        const std::size_t taken = Append(cutout_clip, vertices, MaxCutoutVertices);
+        const std::uint32_t info = PackCutoutInfo(mask.width, mask.height, test);
+        const auto bits = [](float f) {
+            std::uint32_t u;
+            std::memcpy(&u, &f, sizeof u);
+            return u;
+        };
+        for (std::size_t t = 0; t < taken; t += 3) {
+            for (unsigned k = 0; k < 3; ++k) {
+                cutout_records.push_back(bits(float(vertices[t + k].tex_coord0[0])));
+                cutout_records.push_back(bits(float(vertices[t + k].tex_coord0[1])));
+            }
+            cutout_records.push_back(offset);
+            cutout_records.push_back(info);
+        }
+    }
+    // Camera-space cut-out triangles; `records` gets each kept triangle's words.
+    std::vector<float> ViewCutouts(std::vector<std::uint32_t>& records) const {
+        records.clear();
+        if (!projection) return {};
+        const auto inverse = Inverse(*projection);
+        if (!inverse) return {};
+        std::vector<std::size_t> kept;
+        auto out = Unproject(cutout_clip, *inverse, &kept);
+        records.reserve(kept.size() * CutoutRecordWords);
+        for (const auto t : kept)
+            for (unsigned w = 0; w < CutoutRecordWords; ++w)
+                records.push_back(cutout_records[t * CutoutRecordWords + w]);
+        return out;
     }
     // Additive effects glow: each draw becomes a candidate point light at its centre.
     // `effect_color` is the draw's colour with its texture, when the caller could

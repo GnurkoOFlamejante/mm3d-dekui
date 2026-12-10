@@ -5,6 +5,8 @@
 #include "mm3d/depth_of_field.h"
 #include "mm3d/ambient_occlusion.h"
 #include "mm3d/reflections.h"
+#include "mm3d/post_effects.h"
+#include <optional>
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
 namespace Vulkan {class Instance;class Scheduler;class RenderManager;class DescriptorUpdateQueue;}
 namespace MM3D {
@@ -27,6 +29,10 @@ public:
     };
     bool Process(unsigned slot,const Input&,const DepthOfField::Depth&,DepthOfField::Options,
                  AmbientOcclusion::Options = {},Reflections::Options = {});
+    // Colour grading, sharpening and camera motion blur, after Process. `camera` is
+    // the game's camera-to-world transform this frame (none: no motion blur).
+    bool Post(unsigned slot,const Input&,const DepthOfField::Depth&,
+              const std::optional<CameraMidpoint::Matrix>& camera,PostEffects::Options);
 private:
     struct Target {vk::Image image{};vk::DeviceMemory memory{};vk::ImageView view{};unsigned w{},h{};};
     void Destroy(Target&);
@@ -37,7 +43,11 @@ private:
     Vulkan::DescriptorUpdateQueue& updates;
     std::unique_ptr<Vulkan::DescriptorHeap> heap;
     vk::PipelineLayout layout{};
-    vk::Pipeline pipeline{};
+    vk::Pipeline pipeline{},post_pipeline{};
+    bool EnsureTarget(unsigned slot,const Input&);
+    // The previous frame's camera of each image (each eye has its own).
+    struct PreviousCamera {unsigned slot{};VkImage color{};int x{},y{};CameraMidpoint::Matrix camera{};};
+    std::vector<PreviousCamera> previous_cameras;
     vk::Sampler color_sampler{},depth_sampler{};
     std::array<Target,2> targets{};
     struct Retired {Target target;std::uint64_t tick;};

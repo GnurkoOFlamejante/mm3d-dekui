@@ -19,17 +19,25 @@ class RayTracedLighting {
 public:
     RayTracedLighting(const Vulkan::Instance&, Vulkan::Scheduler&, Vulkan::RenderManager&);
     ~RayTracedLighting();
-    // Camera-space x, y, z per vertex, triangle lists; one RGBA8 colour and three
-    // packed vertex normals (RayTracing::PackNormal) per opaque triangle. False
-    // when nothing was built.
-    bool Build(std::span<const float> opaque, std::span<const std::uint32_t> colors,
-               std::span<const std::uint32_t> normals, std::span<const float> water);
+    // Camera-space x, y, z per vertex, triangle lists.
+    struct Geometry {
+        std::span<const float> opaque;
+        std::span<const std::uint32_t> colors;  // one RGBA8 colour per opaque triangle
+        std::span<const std::uint32_t> normals; // three packed normals per opaque triangle
+        std::span<const float> water;
+        std::span<const float> cutout;          // alpha-tested triangles
+        std::span<const std::uint32_t> cutout_records; // RayTracing::CutoutRecordWords each
+        std::span<const std::uint8_t> cutout_masks;
+    };
+    // False when nothing was built.
+    bool Build(const Geometry&);
     // What Shade needs to know about the frame beyond the image.
     struct Scene {
         std::optional<RayTracing::Matrix> camera; // camera-to-world, for blending frames
         std::uint64_t frame = 0;                  // varies the noise from frame to frame
         std::optional<std::array<float, 3>> fog;  // the game's fog colour, for light shafts
         Reflections::Options reflections;         // traced floor reflections follow these
+        std::optional<std::array<float, 3>> water; // the water's own colour
     };
     // Uses the structures from the latest Build in this frame. (No default for
     // `scene`: GCC cannot use Scene's member defaults inside this class.)
@@ -55,14 +63,15 @@ private:
     };
     struct Frame {
         std::uint64_t tick{};
-        Level opaque, water;
+        Level opaque, water, cutout;
+        Buffer cutout_records, cutout_masks;
         Buffer instances, scratch, tlas_storage;
         vk::AccelerationStructureKHR tlas{};
         vk::DeviceSize tlas_scratch{};
         std::array<Buffer, 2> extras{};
         std::array<vk::DescriptorSet, 2> sets{};
         std::array<Buffer, 2> stats{}; // per slot: light-facing pixels, blocked ones
-        bool built{}, has_water{};
+        bool built{}, has_water{}, has_cutouts{};
     };
     struct Image {
         vk::Image image{};
@@ -105,8 +114,9 @@ private:
     Image CreateImage(unsigned width, unsigned height, vk::Format, vk::ImageUsageFlags);
     void Destroy(Level&);
     void Destroy(Frame&);
-    void Reserve(Level&, std::size_t triangles);
-    void Reserve(Frame&, std::size_t opaque, std::size_t water);
+    void Reserve(Level&, std::size_t triangles, bool opaque = true);
+    void Reserve(Frame&, std::size_t opaque, std::size_t water, std::size_t cutout,
+                 std::size_t mask_bytes);
     Frame* Acquire();
 
     const Vulkan::Instance& instance;

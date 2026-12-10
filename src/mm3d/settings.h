@@ -5,6 +5,8 @@
 #include "mm3d/ambient_occlusion.h"
 #include "mm3d/reflections.h"
 #include "mm3d/ray_tracing.h"
+#include "mm3d/post_effects.h"
+#include "mm3d/rumble.h"
 #include "mm3d/ocarina_prompt.h"
 #include "mm3d/file_select_prompt.h"
 #include "mm3d/magic_border.h"
@@ -79,6 +81,8 @@ struct Settings {
     AmbientOcclusion::Options ambient_occlusion;
     Reflections::Options reflections;
     RayTracing::Options ray_tracing;
+    PostEffects::Options post_effects;
+    Rumble::Options rumble;
     bool interpolation_60fps = true;
     bool interpolation_cpu_vertices = true;
     bool classic_saving = false;

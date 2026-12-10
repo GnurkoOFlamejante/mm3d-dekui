@@ -48,6 +48,8 @@
 #include "mm3d/stereo.h"
 #include "mm3d/ground_shadows.h"
 #include "mm3d/fog.h"
+#include "mm3d/post_effects.h"
+#include "mm3d/rumble.h"
 #endif
 
 namespace Vulkan {
@@ -117,6 +119,56 @@ std::optional<MM3D::GroundShadows::Color> SampleTexture(const Pica::RegsInternal
     const auto texel = Pica::Texture::LookupTexture(ref.GetPtr(), u32(s), u32(y), info);
     return MM3D::GroundShadows::Color{texel.x / 255.f, texel.y / 255.f, texel.z / 255.f,
                                       texel.w / 255.f};
+}
+
+// Texture unit 0's alpha shrunk into a cut-out mask, cached. The key covers the
+// address, format, size and a hash of the texture's first bytes, so an address
+// reused for another texture gets its own mask. Null when the texture is unknown.
+const MM3D::RayTracing::CutoutMask* CutoutMaskOf(
+    const Pica::RegsInternal& regs, Memory::MemorySystem& memory,
+    std::unordered_map<std::uint64_t, MM3D::RayTracing::CutoutMask>& cache, std::uint64_t& key) {
+    const auto textures = regs.texturing.GetTextures();
+    const auto& t = textures[0];
+    if (!t.enabled || t.config.type != Pica::TexturingRegs::TextureConfig::Texture2D) return nullptr;
+    const u32 width = t.config.width, height = t.config.height;
+    if (width < 8 || height < 8) return nullptr;
+    auto info = Pica::Texture::TextureInfo::FromPicaRegister(t.config, t.format);
+    const u64 size = u64(info.stride) * u64(height) / 8;
+    auto ref = memory.GetPhysicalRef(t.config.GetPhysicalAddress());
+    if (!ref || size == 0 || ref.GetSize() < size) return nullptr;
+    const u8* data = ref.GetPtr();
+    std::uint64_t hash = 1469598103934665603ull;
+    for (u64 i = 0; i < std::min<u64>(size, 256); ++i) hash = (hash ^ data[i]) * 1099511628211ull;
+    key = hash ^ (u64(t.config.GetPhysicalAddress()) << 1) ^ (u64(t.format) << 40) ^
+          (u64(width) << 48) ^ (u64(height) << 56);
+    if (const auto it = cache.find(key); it != cache.end()) return &it->second;
+    MM3D::RayTracing::CutoutMask mask;
+    mask.width = std::min<u32>(width, MM3D::RayTracing::CutoutMaskSize);
+    mask.height = std::min<u32>(height, MM3D::RayTracing::CutoutMaskSize);
+    mask.alpha.resize(std::size_t(mask.width) * mask.height);
+    for (u32 y = 0; y < mask.height; ++y)
+        for (u32 x = 0; x < mask.width; ++x) {
+            const u32 tx = (2 * x + 1) * width / (2 * mask.width);
+            const u32 ty = (2 * y + 1) * height / (2 * mask.height);
+            mask.alpha[std::size_t(y) * mask.width + x] =
+                u8(Pica::Texture::LookupTexture(data, tx, ty, info).w);
+        }
+    if (cache.size() > 1024) cache.clear();
+    return &cache.emplace(key, std::move(mask)).first->second;
+}
+
+MM3D::RayTracing::CutoutTest CutoutTestOf(const Pica::RegsInternal& regs) {
+    const auto textures = regs.texturing.GetTextures(); // returned by value
+    const auto& t = textures[0];
+    const auto wrap = [](u32 mode) -> unsigned {
+        using T = Pica::TexturingRegs::TextureConfig;
+        if (mode == T::Repeat || mode == T::Repeat2 || mode == T::Repeat3) return 1;
+        if (mode == T::MirroredRepeat) return 2;
+        return 0;
+    };
+    const auto& test = regs.framebuffer.output_merger.alpha_test;
+    return {wrap(u32(t.config.wrap_s.Value())), wrap(u32(t.config.wrap_t.Value())),
+            unsigned(test.func.Value()), unsigned(test.ref.Value())};
 }
 
 // The draw's colour, from its texture combiner evaluated on the CPU at the middle
@@ -951,7 +1003,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     bool dof_depth=false;
 #ifdef ENABLE_MM3D_PRESENTATION
     dof_depth=(MM3D::DepthOfField::enabled.load() || MM3D::AmbientOcclusion::enabled.load() ||
-               MM3D::Reflections::enabled.load() || MM3D::RayTracing::enabled.load()) &&
+               MM3D::Reflections::enabled.load() || MM3D::RayTracing::enabled.load() ||
+               MM3D::PostEffects::Active()) &&
         using_color_fb && !shadow_rendering &&
         MM3D::Widescreen::IsTopViewport(regs.rasterizer.GetViewportRect().GetWidth(),
                                      regs.rasterizer.GetViewportRect().GetHeight());
@@ -1441,6 +1494,27 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
     if (cpu_interpolation) native_cpu_draw = upload_cpu_draw(vertex_batch);
 
 #ifdef ENABLE_MM3D_PRESENTATION
+    // Rumble: the game shakes its camera for earthquakes, explosions and heavy
+    // impacts. Read from the first world-camera draw of each frame.
+    if(MM3D::Rumble::enabled.load() && !use_pause &&
+       pica.vs_setup.GetProgramCodeHash()==0x89b1ab98da3d9241ULL &&
+       pica.vs_setup.GetSwizzleDataHash()==0x6f0b398b1fc186a9ULL) {
+        const auto frame=MM3D::guest_frames.load();
+        if(frame!=rumble_camera_frame) {
+            MM3D::CameraMidpoint::Matrix projection{},camera=MM3D::CameraMidpoint::Identity();
+            for(unsigned r=0;r<4;++r)for(unsigned c=0;c<4;++c)
+                projection[r][c]=pica.vs_setup.uniforms.f[r][c].ToFloat32();
+            if(MM3D::CameraMidpoint::WorldProjection(projection) &&
+               projection[3]!=std::array<double,4>{0,0,0,1}) {
+                for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)
+                    camera[r][c]=pica.vs_setup.uniforms.f[70+r][c].ToFloat32();
+                if(MM3D::CameraMidpoint::Rigid(camera)) {
+                    rumble_camera_frame=frame;
+                    MM3D::Rumble::shake.Observe(frame,{float(camera[0][3]),float(camera[1][3]),float(camera[2][3])});
+                }
+            }
+        }
+    }
     bool hide_drop_shadow=false; // one of the game's drop shadows, replaced by ray tracing
     // Apply exactly once at the world-to-screen-space boundary, before the
     // native HUD draw and before its midpoint replay. Never blur menu geometry.
@@ -1520,6 +1594,13 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             if(!accelerate && !vertex_batch.empty() && MM3D::RayTracing::Perspective(vertex_batch)) {
                 if(opaque && write_depth_fb && !merger.alpha_test.enable)
                     rt_capture.AddTriangles(vertex_batch,!regs.lighting.disable);
+                else if(opaque && write_depth_fb && merger.alpha_test.enable &&
+                        MM3D::RayTracing::cutouts.load()) {
+                    // Leaves, grass and fences: shadows test their texture's alpha.
+                    std::uint64_t key=0;
+                    if(const auto* mask=CutoutMaskOf(regs,memory,rt_cutout_masks,key))
+                        rt_capture.AddCutout(vertex_batch,key,*mask,CutoutTestOf(regs));
+                }
                 else if(additive)
                     rt_capture.AddEmitter(vertex_batch,GlowColor(regs,memory,vertex_batch));
                 else if(!opaque && !merger.alpha_test.enable) {
@@ -1549,7 +1630,7 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                             LOG_INFO(Render_Vulkan,"Ray tracing: kept a flat translucent patch ({} vertices, colour {:.2f} {:.2f} {:.2f} alpha {:.2f})",
                                      vertex_batch.size(),colour[0],colour[1],colour[2],colour[3]);
                         }
-                        rt_capture.AddWater(vertex_batch);
+                        rt_capture.AddWater(vertex_batch,GlowColor(regs,memory,vertex_batch));
                     }
                 }
             }
@@ -1575,6 +1656,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 regs.rasterizer.depthmap_enable==Pica::RasterizerRegs::WBuffering,
                 compare==CF::GreaterThan||compare==CF::GreaterThanOrEqual);
             dof_scene.viewport={float(vp.x),float(vp.y),float(vp.width),float(vp.height)};
+            {
+                // The game's camera-to-world transform, for motion blur.
+                auto camera=MM3D::CameraMidpoint::Identity();
+                for(unsigned r=0;r<3;++r)for(unsigned c=0;c<4;++c)
+                    camera[r][c]=pica.vs_setup.uniforms.f[70+r][c].ToFloat32();
+                if(MM3D::CameraMidpoint::Rigid(camera))dof_scene.camera=camera;
+                else dof_scene.camera.reset();
+            }
             if(dof_scene.transform) {
                 dof_scene.transform->projection[0]*=vs_data.clip_scale_x;
                 dof_scene.transform->projection[1]*=vs_data.clip_scale_y*(vs_data.flip_viewport?-1.f:1.f);
@@ -1624,8 +1713,14 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     MM3D::RayTracing::last_light.store(light.has_value());
                     MM3D::RayTracing::last_water.store(unsigned(water.size()/9));
                     MM3D::RayTracing::last_emitters.store(unsigned(rt_emitters.size()));
-                    rt_built=!ray_tracing->Failed() && ray_tracing->Build(triangles,triangle_colors,triangle_normals,water);
-                    rt_scene={rt_capture.camera,frame,rt_capture.fog_color,MM3D::Reflections::Get()};
+                    std::vector<std::uint32_t> cutout_records;
+                    const auto cutouts=rt.cutouts?rt_capture.ViewCutouts(cutout_records):std::vector<float>{};
+                    if(!rt.cutouts)cutout_records.clear();
+                    MM3D::RayTracing::last_cutouts.store(unsigned(cutouts.size()/9));
+                    rt_built=!ray_tracing->Failed() && ray_tracing->Build({triangles,triangle_colors,triangle_normals,
+                        water,cutouts,cutout_records,rt_capture.cutout_masks});
+                    rt_scene={rt_capture.camera,frame,rt_capture.fog_color,MM3D::Reflections::Get(),
+                        rt_capture.WaterColor()};
                     if(rt_built)ray_tracing->Shade(0,scene_input,*dof_scene.transform,light,rt_emitters,rt,rt_scene);
                     rt_light_scene=light;
                 }
@@ -1634,6 +1729,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                 if(rt_built && rt.reflections)reflections.enabled=false;
                 depth_of_field->Process(0,scene_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                     reflections);
+                const auto post=MM3D::PostEffects::Get();
+                depth_of_field->Post(0,scene_input,*dof_scene.transform,dof_scene.camera,post);
                 if(midpoint_layer) {
                     auto& layer=*it->second;const auto attachments=layer.Attachments();
                     const MM3D::SceneEffects::Input layer_input{attachments[0],attachments[1],layer.View(),layer.DepthSampleView(),
@@ -1644,6 +1741,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
                     if(rt_built)ray_tracing->Shade(1,layer_input,*dof_scene.transform,rt_light_scene,rt_emitters,rt,rt_scene);
                     depth_of_field->Process(1,layer_input,*dof_scene.transform,options,MM3D::AmbientOcclusion::Get(),
                         reflections);
+                    // The midpoint image is graded the same; its camera is in between, so no blur.
+                    depth_of_field->Post(1,layer_input,*dof_scene.transform,std::nullopt,post);
                 }
                 // This pass is consumed; a later eye starts a fresh capture.
                 rt_capture.Reset(frame,0);
@@ -1655,7 +1754,8 @@ bool RasterizerVulkan::Draw(bool accelerate, bool is_indexed) {
             }
         }
     } else if((!MM3D::DepthOfField::enabled.load()&&!MM3D::AmbientOcclusion::enabled.load()&&
-               !MM3D::Reflections::enabled.load()&&!MM3D::RayTracing::enabled.load()) || inventory_owner) {
+               !MM3D::Reflections::enabled.load()&&!MM3D::RayTracing::enabled.load()&&
+               !MM3D::PostEffects::Active()) || inventory_owner) {
         dof_scene={};
         rt_capture.Reset(0,0);
     }

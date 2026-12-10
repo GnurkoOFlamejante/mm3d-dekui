@@ -22,6 +22,7 @@
 #include "common/threadsafe_queue.h"
 #include "core/frontend/input.h"
 #include "input_common/sdl/sdl_impl.h"
+#include "mm3d/rumble.h"
 
 // These structures are not actually defined in the headers, so we need to define them here to use
 // them.
@@ -483,6 +484,30 @@ void SDLState::HandleGameControllerEvent(const SDL_Event& event) {
     }
 }
 
+void SDLState::ApplyRumble() {
+    const auto request = MM3D::Rumble::Current();
+    if (request.serial == rumble_serial) return;
+    rumble_serial = request.serial;
+    const auto now = MM3D::Rumble::NowMs();
+    const auto remaining = request.until_ms > now ? request.until_ms - now : 0;
+    const auto motor = [](float v) { return static_cast<Uint16>(std::clamp(v, 0.f, 1.f) * 65535.f); };
+    const Uint16 low = remaining ? motor(request.low) : 0;
+    const Uint16 high = remaining ? motor(request.high) : 0;
+    const Uint32 duration = static_cast<Uint32>(std::min<std::int64_t>(remaining, 5000));
+#if SDL_VERSION_ATLEAST(2, 0, 9)
+    std::lock_guard lock{joystick_map_mutex};
+    for (const auto& joystick : *joystick_vector) {
+        if (auto* controller = joystick->GetSDLGameController()) {
+            SDL_GameControllerRumble(controller, low, high, duration);
+        } else if (auto* device = joystick->GetSDLJoystick()) {
+            SDL_JoystickRumble(device, low, high, duration);
+        }
+    }
+#else
+    (void)low, (void)high, (void)duration;
+#endif
+}
+
 void SDLState::CloseJoysticks() {
     std::lock_guard lock{joystick_map_mutex};
     joystick_map.clear();
@@ -853,6 +878,7 @@ SDLState::SDLState() {
             using namespace std::chrono_literals;
             while (initialized) {
                 SDL_PumpEvents();
+                ApplyRumble();
                 std::this_thread::sleep_for(10ms);
             }
         });

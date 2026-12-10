@@ -22,6 +22,7 @@
 #include "mm3d/dungeon_map.h"
 #include "mm3d/effect_capture.h"
 #include "mm3d/difficulty.h"
+#include "mm3d/rumble.h"
 #include "mm3d/actor_draw_distance.h"
 #include "mm3d/prop_draw_distance.h"
 #include "mm3d/vegetation_draw_distance.h"
@@ -816,6 +817,10 @@ public:
         if(swi==MM3D::Difficulty::SVC) {
             auto& regs=parent.jit->Regs();
             regs[2]=MM3D::Difficulty::ApplyDamage(regs[2],regs[4],MM3D::Difficulty::damage_multiplier.load());
+            // Every hit Link takes rumbles, as with the N64 Rumble Pak.
+            if(const auto delta=static_cast<s32>(regs[4]);delta<0)
+                MM3D::Rumble::Damage(static_cast<u32>(-static_cast<s64>(delta))*
+                    static_cast<u32>(std::clamp(MM3D::Difficulty::damage_multiplier.load(),1,16)));
             return; // displaced ADD does not alter CPSR or the other registers
         }
         if(swi==MM3D::NativeStartup::FirstSVC||swi==MM3D::NativeStartup::FirstSVC+1) {

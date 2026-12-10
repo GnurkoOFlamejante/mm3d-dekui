@@ -132,6 +132,8 @@ void ApplyPresentationSettings(const Settings& settings) {
     AmbientOcclusion::Apply(settings.ambient_occlusion);
     Reflections::Apply(settings.reflections);
     RayTracing::Apply(settings.ray_tracing);
+    PostEffects::Apply(settings.post_effects);
+    Rumble::Apply(settings.rumble);
     ClassicSaving::enabled.store(settings.classic_saving);
     ClassicDoubleTime::enabled.store(settings.classic_double_time);
     OwlSword::enabled.store(settings.sword_activate_owls);
@@ -919,8 +921,28 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                 hover_help("Other glowing effects that stay in place, such as sparkles, magic and lamps "
                     "that are not orange. Up to 8 lights of all kinds at a time.");
                 changed|=ImGui::SliderFloat("Water reflections",&o.water,0.f,1.f,"%.2f");
-                hover_help("Translucent water surfaces reflect the scene. Reflections of things off screen "
-                    "fall back to the sky colour.");
+                hover_help("Translucent water surfaces reflect the scene, including what is off screen. "
+                    "Off-screen things show their vertex colour, because textures are not available "
+                    "to the ray tracer.");
+                changed|=ImGui::SliderFloat("Water depth tint",&o.water_depth,0.f,1.f,"%.2f");
+                hover_help("Deep water looks darker and takes on the water's colour; shallow water stays clear.");
+                changed|=ImGui::SliderFloat("Water ripples",&o.ripples,0.f,1.f,"%.2f");
+                hover_help("Small moving waves that bend the reflections and what is seen through the water.");
+                changed|=ImGui::Checkbox("Shadows from leaves, grass and fences",&o.cutouts);
+                hover_help("Plants, railings and other see-through textures cast shadows in their own shape, "
+                    "with the gaps letting light through.");
+                changed|=ImGui::SliderFloat("Sky-tinted shadows",&o.sky_tint,0.f,1.f,"%.2f");
+                hover_help("Shadowed areas take on the colour of the sky or the area's fog, as they do outdoors, "
+                    "instead of plain grey.");
+                changed|=ImGui::SliderFloat("Sun glints",&o.glints,0.f,1.f,"%.2f");
+                hover_help("Bright highlights of the sun or main light on water and shiny floors. "
+                    "Only where the light is not blocked.");
+                changed|=ImGui::SliderFloat("Light from bright surfaces",&o.emissive,0.f,1.f,"%.2f");
+                hover_help("Very bright surfaces, such as lit windows, lava and glowing crystals, "
+                    "cast more of their colour onto what is around them in bounce light and path tracing.");
+                changed|=ImGui::SliderFloat("Glow halos",&o.halos,0.f,1.f,"%.2f");
+                hover_help("A soft haze in the air around torches, fairies and other glows. "
+                    "Stronger in fog.");
                 if(ImGui::Button("Reset ray tracing")){o=RayTracing::Options{};o.enabled=true;changed=true;}
                 if(RayTracing::supported.load()) {
                     ImGui::TextDisabled("Scene: %u triangles, %u water. Light for shadows: %s",
@@ -929,10 +951,56 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
                     ImGui::TextDisabled("Lights: %u fire, %u fairies, %u other. Game shadows hidden: %u",
                         RayTracing::last_fire.load(),RayTracing::last_fairies.load(),RayTracing::last_glows.load(),
                         RayTracing::last_hidden_shadows.load());
+                    ImGui::TextDisabled("Leaf, grass and fence triangles: %u",RayTracing::last_cutouts.load());
                 }
             }
             if(changed) {
                 RayTracing::Apply(o);
+                state.status=state.settings.Save(state.directory+"presentation.json")?
+                    "Graphics settings saved":"Graphics settings save FAILED";
+                if(inspection_paused.load())step_requested.store(true);
+            }
+        };
+        [[maybe_unused]] const auto post_effects_control=[&]() {
+            ImGui::SeparatorText("Colour and camera");
+            auto& o=state.settings.post_effects;
+            bool changed=false;
+            // The preset that matches the current grading, if any.
+            int preset=-1;
+            for(std::size_t i=0;i<PostEffects::Presets.size();++i) {
+                const auto& p=PostEffects::Presets[i];
+                if(std::abs(o.contrast-p.contrast)<1e-3f && std::abs(o.saturation-p.saturation)<1e-3f &&
+                   std::abs(o.warmth-p.warmth)<1e-3f && std::abs(o.vignette-p.vignette)<1e-3f)
+                    preset=int(i);
+            }
+            const char* preset_name=preset<0?"Custom":PostEffects::Presets[std::size_t(preset)].name;
+            if(ImGui::BeginCombo("Colour preset",preset_name)) {
+                for(std::size_t i=0;i<PostEffects::Presets.size();++i) {
+                    const auto& p=PostEffects::Presets[i];
+                    if(ImGui::Selectable(p.name,int(i)==preset)) {
+                        o.contrast=p.contrast;o.saturation=p.saturation;o.warmth=p.warmth;o.vignette=p.vignette;
+                        changed=true;
+                    }
+                }
+                ImGui::EndCombo();
+            }
+            hover_help("Ready-made colour grading. The sliders below fine-tune it.");
+            changed|=ImGui::SliderFloat("Contrast",&o.contrast,.5f,1.5f,"%.2f");
+            changed|=ImGui::SliderFloat("Saturation",&o.saturation,0.f,2.f,"%.2f");
+            hover_help("0 is black and white, 1 is the original colour.");
+            changed|=ImGui::SliderFloat("Warmth",&o.warmth,-1.f,1.f,"%.2f");
+            hover_help("Below 0 is cooler and bluer, above 0 warmer and more golden.");
+            changed|=ImGui::SliderFloat("Vignette",&o.vignette,0.f,1.f,"%.2f");
+            hover_help("Darkens the corners of the picture.");
+            changed|=ImGui::SliderFloat("Sharpening",&o.sharpen,0.f,1.f,"%.2f");
+            hover_help("Crisper texture detail, useful at higher internal resolutions or with blurry textures.");
+            changed|=ImGui::SliderFloat("Camera motion blur",&o.motion_blur,0.f,1.f,"%.2f");
+            hover_help("Blurs the picture when the camera turns or moves quickly. Off by default. "
+                "Characters moving in front of a still camera are not blurred.");
+            if(ImGui::Button("Reset colour and camera")){o=PostEffects::Options{};changed=true;}
+            help_text("Applies to the game world only, not the HUD.");
+            if(changed) {
+                PostEffects::Apply(o);
                 state.status=state.settings.Save(state.directory+"presentation.json")?
                     "Graphics settings saved":"Graphics settings save FAILED";
                 if(inspection_paused.load())step_requested.store(true);
@@ -1383,6 +1451,7 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
 #ifndef __ANDROID__
                 reflections_control();
                 ray_tracing_control();
+                post_effects_control();
 #endif
                 bool sync=vsync.load()!=0;
                 if(ImGui::Checkbox("VSync",&sync))set_vsync.store(sync);
@@ -1459,6 +1528,25 @@ void Overlay::Draw(vk::CommandBuffer command, vk::Framebuffer framebuffer,
             }
             if(ImGui::BeginTabItem("Controls")) {
                 text_controls();
+#ifndef __ANDROID__
+                {
+                    auto& r=state.settings.rumble;
+                    bool changed=ImGui::Checkbox("Rumble",&r.enabled);
+                    hover_help("Controller rumble like the N64 Rumble Pak: when Link is hurt, and when the "
+                        "game shakes the camera for earthquakes, explosions and heavy stomps. "
+                        "Works with controllers that support rumble.");
+                    ImGui::BeginDisabled(!r.enabled);
+                    changed|=ImGui::SliderFloat("Rumble strength",&r.strength,0.f,2.f,"%.2f");
+                    ImGui::SameLine();
+                    if(ImGui::Button("Test")){Rumble::Apply(r);Rumble::Pulse(.8f,.4f,400);}
+                    ImGui::EndDisabled();
+                    if(changed) {
+                        Rumble::Apply(r);
+                        state.status=state.settings.Save(state.directory+"presentation.json")?
+                            "Rumble saved":"Rumble save FAILED";
+                    }
+                }
+#endif
                 if(ImGui::Button("Configure controller / keyboard"))PlayerSettings::controls.store(true);
 #ifndef __ANDROID__
                 if(ImGui::Button("Fullscreen shortcut..."))PlayerSettings::fullscreen_shortcut.store(true);

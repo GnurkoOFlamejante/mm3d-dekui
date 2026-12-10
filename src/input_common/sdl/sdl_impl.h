@@ -5,6 +5,7 @@
 #pragma once
 
 #include <atomic>
+#include <cstdint>
 #include <memory>
 #include <map>
 #include <thread>
@@ -57,6 +58,10 @@ private:
 
     /// Needs to be called before SDL_QuitSubSystem.
     void CloseJoysticks();
+
+    /// Sends the mod's current rumble request (N64 Rumble Pak style) to every controller.
+    void ApplyRumble();
+    std::uint32_t rumble_serial = 0;
 
     /// Map of GUID of a list of corresponding virtual Joysticks
     std::unordered_map<std::string, std::shared_ptr<std::vector<std::shared_ptr<SDLJoystick>>>>

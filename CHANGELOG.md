@@ -13,7 +13,7 @@
 - **Ray tracing (experimental)**
   - Enable under **Graphics → Ray tracing**. Needs a GPU with Vulkan ray queries (NVIDIA RTX, AMD RX 6000 or newer).
   - Hardware ray-traced shadows from the scene's main directional light, and ray-traced ambient occlusion.
-  - Scene geometry comes from CPU vertex processing, so Hardware shaders must be off. Foliage and transparent effects cast no shadows.
+  - Scene geometry comes from CPU vertex processing, so Hardware shaders must be off. Transparent effects cast no shadows.
   - Bounce light (global illumination), light and shadows from fire, fairies and other glowing effects, and water reflections.
   - **Path tracing** option for bounce light: several bounces per path, light from surfaces just off screen, and a denoiser. Off-screen surfaces use their vertex colour, since their textures are unknown.
 - Reflections skip grass and rough, textured ground, and use the world's real up direction to find floors.
@@ -34,6 +34,14 @@
 - **Trace floor reflections** (on by default): shiny floors are reflected with ray tracing, using the Reflections settings and replacing the screen-space reflections, so off-screen objects show and nothing cuts off at the screen edges.
 - Glow lights are split into **fire**, **fairies** and **other glows**, each with its own slider. Glows are followed from frame to frame in the world using the game's camera: positions are smoothed, lights fade in and out instead of popping, and a glow seen moving around (Tatl, other fairies) counts as a fairy. Fire is told apart by its orange-to-red colour, now read from the effect's texture rather than only its vertex colours. Fairy light casts no shadows by default (**Fairies cast shadows** turns them on), since those shadows swing around as the fairy moves.
 - New **Hide the game's own shadows** option (on by default): while ray-traced shadows are on, the dark patches the game draws under characters are left out so shadows do not double up. The log notes the first one left out, and a few flat see-through patches that were kept.
+- **Shadows from leaves, grass and fences** (on by default): see-through textures such as leaves, grass, railings and grates cast shadows in their own shape, with light passing through the gaps. Each texture's alpha is copied at up to 64×64 and tested on the GPU the way the game's alpha test does.
+- **Sky-tinted shadows**: shadowed areas take on the sky or fog colour of the area instead of plain grey.
+- **Sun glints**: bright highlights of the sun or main light on water and shiny floors, only where the light reaches.
+- **Better water**: reflections now include what is off screen (by vertex colour), deep water darkens and takes on the water's colour (**Water depth tint**), and small moving waves bend reflections and what is seen through the water (**Water ripples**).
+- **Light from bright surfaces**: very bright surfaces such as lit windows, lava and glowing crystals add more of their colour to bounce light and path tracing.
+- **Glow halos**: a soft haze in the air around torches, fairies and other glows, stronger in fog.
+- **Colour and camera** section under **Graphics**, working with or without ray tracing: colour presets (Neutral, Vivid, Warm, Cool, Cinematic, Faded), contrast, saturation, warmth, vignette, **sharpening**, and **camera motion blur** (off by default; camera cuts are not blurred). Applies to the game world only, not the HUD.
+- **Rumble** under **Controls**, in the spirit of the N64 Rumble Pak: controllers rumble when Link is hurt (stronger for bigger hits) and when the game shakes the camera, such as earthquakes, explosions, boss stomps and Goron pounds. On by default, with a strength slider and a test button. Uses SDL rumble, so it works with XInput, PlayStation, Switch and other controllers that support it.
 
 ### Fixed
 

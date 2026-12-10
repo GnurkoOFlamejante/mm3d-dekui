@@ -571,8 +571,12 @@ int main(int argc, char** argv) {
         Require(!settings.fast_time,"fast time defaults off");
         Require(!settings.depth_of_field.enabled&&!settings.ambient_occlusion.enabled&&!settings.reflections.enabled&&
                 !settings.ray_tracing.enabled&&settings.ray_tracing.hide_game_shadows&&
-                !settings.ray_tracing.fairy_shadows&&settings.ray_tracing.temporal&&settings.ray_tracing.reflections,
+                !settings.ray_tracing.fairy_shadows&&settings.ray_tracing.temporal&&settings.ray_tracing.reflections&&
+                settings.ray_tracing.cutouts&&settings.ray_tracing.sky_tint==.5f&&settings.ray_tracing.halos==.5f,
                 "scene effects default off");
+        Require(!MM3D::PostEffects::Active(settings.post_effects)&&settings.post_effects.motion_blur==0.f,
+                "colour grading, sharpening and motion blur default off");
+        Require(settings.rumble.enabled&&settings.rumble.strength==1.f,"rumble defaults on");
         {
             namespace R=MM3D::Reflections;
             const std::array<float,4> proj{2.f,-1.2f,.1f,-.05f};
@@ -616,7 +620,10 @@ int main(int argc, char** argv) {
         settings.depth_of_field={true,800.f,1600.f,2.f};
         settings.ambient_occlusion={true,.75f,60.f};
         settings.reflections={true,.7f,2500.f,false};
-        settings.ray_tracing={true,.3f,.8f,120.f,.25f,.9f,1.5f,true,3,4,false,.25f,1.75f,true,false,.75f,.6f,false};
+        settings.ray_tracing={true,.3f,.8f,120.f,.25f,.9f,1.5f,true,3,4,false,.25f,1.75f,true,false,.75f,.6f,false,
+                              false,.8f,.2f,.9f,.6f,.7f,.4f};
+        settings.post_effects={1.2f,.6f,-.4f,.3f,.5f,.25f};
+        settings.rumble={false,1.5f};
         Require(settings.player_hud.banner_y==0,"location banner uses editor position by default");
         Require(settings.player_hud.magic_width==1.04f,"fresh magic width uses arranged layout");
         settings.player_hud.magic_width=1.75f;
@@ -692,7 +699,37 @@ int main(int argc, char** argv) {
                 !loaded.ray_tracing.temporal&&loaded.ray_tracing.softness==.75f&&loaded.ray_tracing.shafts==.6f&&
                 !loaded.ray_tracing.reflections&&
                 loaded.ray_tracing.path_samples==3&&loaded.ray_tracing.path_bounces==4&&
-                !loaded.ray_tracing.hide_game_shadows,"ray tracing controls persist");
+                !loaded.ray_tracing.hide_game_shadows&&!loaded.ray_tracing.cutouts&&
+                loaded.ray_tracing.sky_tint==.8f&&loaded.ray_tracing.glints==.2f&&
+                loaded.ray_tracing.water_depth==.9f&&loaded.ray_tracing.ripples==.6f&&
+                loaded.ray_tracing.emissive==.7f&&loaded.ray_tracing.halos==.4f,"ray tracing controls persist");
+        Require(loaded.post_effects.contrast==1.2f&&loaded.post_effects.saturation==.6f&&
+                loaded.post_effects.warmth==-.4f&&loaded.post_effects.vignette==.3f&&
+                loaded.post_effects.sharpen==.5f&&loaded.post_effects.motion_blur==.25f,
+                "colour grading controls persist");
+        Require(!loaded.rumble.enabled&&loaded.rumble.strength==1.5f,"rumble controls persist");
+        {
+            namespace Ru=MM3D::Rumble;
+            Ru::Apply({true,1.f});
+            const auto before=Ru::Current().serial;
+            Ru::Damage(16,1000); // one heart
+            auto r=Ru::Current();
+            Require(r.serial!=before&&r.low>.7f&&r.until_ms>1300,"damage rumbles");
+            Ru::Pulse(.1f,.1f,50,1010); // weaker: keeps the stronger pulse
+            Require(Ru::Current().low==r.low,"weaker rumble does not cut a hit short");
+            Ru::Apply({false,1.f});
+            r=Ru::Current();
+            Ru::Damage(64,2000);
+            Require(Ru::Current().serial==r.serial,"rumble off sends nothing");
+            Ru::Apply({true,1.f});
+            // A steady camera move is not a shake; a camera jumping back and forth is.
+            Ru::ShakeDetector pan,quake;
+            float felt=0;
+            for(int f=0;f<10;++f)felt=std::max(felt,pan.Observe(std::uint64_t(f),{float(f)*20.f,0.f,0.f},3000));
+            Require(felt==0.f,"camera pans do not rumble");
+            for(int f=0;f<10;++f)felt=std::max(felt,quake.Observe(std::uint64_t(f),{f%2?6.f:-6.f,float(f)*3.f,0.f},3000));
+            Require(felt>0.f,"camera shakes rumble");
+        }
         const auto photo=loaded.inventory_menu.gear.poses[MM3D::GearMenu::Photo];
         Require(photo.x==100&&photo.y==15&&photo.scale==.5f,"photo placement persists");
         Require(loaded.file_select.entrance_ease==2.75f,"file entrance ease persists");

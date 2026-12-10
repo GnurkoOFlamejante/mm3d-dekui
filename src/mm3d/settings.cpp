@@ -398,7 +398,23 @@ bool Settings::Load(const QString& path) {
         object.value("ray_tracing_temporal").toBool(true),
         float(object.value("ray_tracing_softness").toDouble(.35)),
         float(object.value("ray_tracing_shafts").toDouble(.4)),
-        object.value("ray_tracing_reflections").toBool(true)});
+        object.value("ray_tracing_reflections").toBool(true),
+        object.value("ray_tracing_cutouts").toBool(true),
+        float(object.value("ray_tracing_sky_tint").toDouble(.5)),
+        float(object.value("ray_tracing_glints").toDouble(.5)),
+        float(object.value("ray_tracing_water_depth").toDouble(.5)),
+        float(object.value("ray_tracing_ripples").toDouble(.3)),
+        float(object.value("ray_tracing_emissive").toDouble(.5)),
+        float(object.value("ray_tracing_halos").toDouble(.5))});
+    post_effects = PostEffects::Sanitize({
+        float(object.value("grading_contrast").toDouble(1)),
+        float(object.value("grading_saturation").toDouble(1)),
+        float(object.value("grading_warmth").toDouble(0)),
+        float(object.value("grading_vignette").toDouble(0)),
+        float(object.value("sharpen").toDouble(0)),
+        float(object.value("motion_blur").toDouble(0))});
+    rumble = Rumble::Sanitize({object.value("rumble").toBool(true),
+                               float(object.value("rumble_strength").toDouble(1))});
     reflections = Reflections::Sanitize({
         object.value("reflections").toBool(false),
         float(object.value("reflections_strength").toDouble(.5)),
@@ -506,6 +522,14 @@ bool Settings::Save(const QString& path) const {
         {"ray_tracing_fairy_shadows", ray_tracing.fairy_shadows},
         {"ray_tracing_temporal", ray_tracing.temporal}, {"ray_tracing_softness", ray_tracing.softness},
         {"ray_tracing_shafts", ray_tracing.shafts}, {"ray_tracing_reflections", ray_tracing.reflections},
+        {"ray_tracing_cutouts", ray_tracing.cutouts}, {"ray_tracing_sky_tint", ray_tracing.sky_tint},
+        {"ray_tracing_glints", ray_tracing.glints}, {"ray_tracing_water_depth", ray_tracing.water_depth},
+        {"ray_tracing_ripples", ray_tracing.ripples}, {"ray_tracing_emissive", ray_tracing.emissive},
+        {"ray_tracing_halos", ray_tracing.halos},
+        {"grading_contrast", post_effects.contrast}, {"grading_saturation", post_effects.saturation},
+        {"grading_warmth", post_effects.warmth}, {"grading_vignette", post_effects.vignette},
+        {"sharpen", post_effects.sharpen}, {"motion_blur", post_effects.motion_blur},
+        {"rumble", rumble.enabled}, {"rumble_strength", rumble.strength},
         {"ray_tracing_path_samples", ray_tracing.path_samples},
         {"ray_tracing_path_bounces", ray_tracing.path_bounces},
         {"ray_tracing_hide_game_shadows", ray_tracing.hide_game_shadows},
